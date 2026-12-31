@@ -1,0 +1,47 @@
+# Install once per clone:
+#   pre-commit install
+default_install_hook_types: [pre-commit, prepare-commit-msg, commit-msg, pre-push]
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8            # check the latest version on GitHub
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+        types_or: [python, jupyter]
+      - id: ruff-format
+        types_or: [python, jupyter]
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v2.5.0
+    hooks:
+      - id: mypy
+        files: ^backend/
+  - repo: local
+    hooks:
+      - id: fix-tells
+        name: Fix mechanical AI tells (re-stage if it changed files)
+        entry: python tools/fix_tells.py
+        language: system
+        types: [python]
+      - id: ai-tells
+        name: AI tells in code
+        entry: python tools/ai_tells.py
+        language: system
+        types_or: [python, jupyter]
+      - id: suggest-commit-msg
+        name: Suggest commit message (local Ollama)
+        entry: python tools/suggest_commit.py
+        language: system
+        stages: [prepare-commit-msg]
+        always_run: true
+        verbose: false
+      - id: ai-tells-commit-msg
+        name: AI tells in commit message
+        entry: python tools/ai_tells.py --commit-msg
+        language: system
+        stages: [commit-msg]
+      - id: ai-tells-project
+        name: Project shows the engineering
+        entry: python tools/ai_tells.py --project .
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
