@@ -1,6 +1,5 @@
-from fastapi.testclient import TestClient
-
 import main
+from fastapi.testclient import TestClient
 
 client = TestClient(main.app)
 
@@ -8,20 +7,21 @@ client = TestClient(main.app)
 def _drive_until_triggered(max_polls: int = 60) -> dict:
     """Poll /drift until the demo cycle crosses the threshold and the gate fires."""
     for _ in range(max_polls):
-        data = client.get("/drift").json()
-        if data["gate"] == "TRIGGERED":
-            return data
+        drift_state = client.get("/drift").json()
+        if drift_state["gate"] == "TRIGGERED":
+            return drift_state
     raise AssertionError("gate never triggered during the demo cycle")
 
 
 # --- scoring -----------------------------------------------------------------
+
 
 def test_tokenize_drops_short_tokens_and_code_boilerplate():
     tokens = main._tokenize("def return value: ledger immutable abc")
     assert "ledger" in tokens
     assert "immutable" in tokens
     assert "return" not in tokens  # code stop word
-    assert "abc" not in tokens     # shorter than 5 characters
+    assert "abc" not in tokens  # shorter than 5 characters
 
 
 def test_production_scorer_range():
@@ -36,22 +36,24 @@ def test_production_scorer_range():
 
 # --- intent fingerprint ------------------------------------------------------
 
+
 def test_spec_fingerprint_is_stable_and_detects_any_edit():
     specs = {"tech.md": "region: eu-central-1", "spec.json": "{}"}
     same = dict(reversed(list(specs.items())))
     edited = {**specs, "tech.md": "region: eu-central-1\nnew rule"}
-    assert main.spec_fingerprint(specs) == main.spec_fingerprint(same)
-    assert main.spec_fingerprint(specs) != main.spec_fingerprint(edited)
+    assert main.spec_fingerprint(specs) == main.spec_fingerprint(same)  # noqa: AIT062  invariant: key order ignored
+    assert main.spec_fingerprint(specs) != main.spec_fingerprint(edited)  # noqa: AIT062  invariant: any edit changes it
 
 
 # --- API -----------------------------------------------------------------------
 
+
 def test_drift_endpoint_reports_state_and_finds_intent_files():
-    data = client.get("/drift").json()
-    assert set(data) >= {"drift", "status", "threshold", "gate", "demo_mode", "spec_vault"}
-    assert data["demo_mode"] is True
-    assert data["spec_vault"] == "OK"
-    assert data["threshold"] == main.DRIFT_THRESHOLD
+    payload = client.get("/drift").json()
+    assert set(payload) >= {"drift", "status", "threshold", "gate", "demo_mode", "spec_vault"}
+    assert payload["demo_mode"] is True
+    assert payload["spec_vault"] == "OK"
+    assert payload["threshold"] == main.DRIFT_THRESHOLD
 
 
 def test_empty_justification_is_refused():

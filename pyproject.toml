@@ -27,3 +27,47 @@ build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# Strict gate covers the shipped backend and its tests. The kit's own scripts
+# (tools/) are excluded like in the template. test_research/ and integrations/
+# are auxiliary research and example code, not the shipped service; see
+# DECISIONS.md for why they are out of the strict gate for now.
+extend-exclude = ["tools", "test_research", "integrations", "frontend"]
+
+[tool.ruff.lint]
+select = [
+  "E", "W",    # PEP 8 layout
+  "F",         # unused imports/variables, undefined names
+  "I",         # sorted imports
+  "N",         # PEP 8 naming
+  "D",         # docstrings (PEP 257)
+  "UP",        # modern Python syntax
+  "B",         # likely bugs
+  "SIM",       # needlessly complex code
+  "ERA",       # commented-out code
+  "BLE",       # blind `except Exception`
+  "S",         # security: hard-coded passwords, shell injection
+  "T20",       # print() in library code
+  "C90",       # functions that are too complex
+  "PLR",       # too many branches/statements, magic numbers
+  "ANN",       # missing type hints
+]
+ignore = ["D100", "D104", "D203", "D213", "PLR0913"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "D", "ANN", "PLR2004"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 8
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+disallow_untyped_defs = true

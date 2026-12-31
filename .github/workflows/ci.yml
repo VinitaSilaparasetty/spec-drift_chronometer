@@ -9,6 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    name: Lint and type-check (Python backend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install tools
+        run: pip install ruff==0.17.8 mypy==2.5.0 fastapi mangum
+      - name: Ruff lint
+        run: ruff check backend tests
+      - name: Ruff format
+        run: ruff format --check backend tests
+      - name: Mypy
+        run: mypy backend
+      - name: AI tells (code and project)
+        run: python tools/ai_tells.py backend tests --project .
+
   backend:
     name: Backend tests
     runs-on: ubuntu-latest
