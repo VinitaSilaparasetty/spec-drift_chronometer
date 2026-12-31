@@ -1,0 +1,158 @@
+diff --git a/benchmarks/benchmarks/bench_datetime.py b/benchmarks/benchmarks/bench_datetime.py
+index fc0d6438266..e0c356effb6 100644
+--- a/benchmarks/benchmarks/bench_datetime.py
++++ b/benchmarks/benchmarks/bench_datetime.py
+@@ -129,3 +129,29 @@ def setup(self, size, dtype):
+ 
+     def time_datetime_as_string(self, size, dtype):
+         np.datetime_as_string(self.arr)
++
++
++class DatetimeArgsort(Benchmark):
++    """Default (quicksort) argsort of datetime64/timedelta64, with and
++    without NaT, which must sort to the end.
++    """
++    params = [
++        [10_000, 1_000_000],
++        ['datetime64[ms]', 'datetime64[ns]', 'timedelta64[s]'],
++        ['random', 'mostly_sorted_nat'],
++    ]
++    param_names = ['size', 'dtype', 'order']
++
++    def setup(self, size, dtype, order):
++        rng = np.random.default_rng(0xD47E)
++        if order == 'random':
++            vals = rng.integers(-(1 << 50), 1 << 50, size=size)
++        else:
++            vals = (np.sort(rng.integers(0, 1 << 40, size=size))
++                    + rng.integers(-(1 << 20), 1 << 20, size=size))
++        self.arr = vals.astype(dtype)
++        if order == 'mostly_sorted_nat':
++            self.arr[::997] = np.array('NaT', dtype=dtype)
++
++    def time_argsort(self, size, dtype, order):
++        np.argsort(self.arr)
+diff --git a/numpy/_core/src/npysort/quicksort.hpp b/numpy/_core/src/npysort/quicksort.hpp
+index 405fb51bb9c..a2da465c0b8 100644
+--- a/numpy/_core/src/npysort/quicksort.hpp
++++ b/numpy/_core/src/npysort/quicksort.hpp
+@@ -127,6 +127,42 @@ inline bool aquicksort_dispatch(T *start, npy_intp* arg, npy_intp num)
+             return true;
+         }
+     }
++    else if constexpr (
++        (std::is_same_v<Tag, npy::datetime_tag> ||
++         std::is_same_v<Tag, npy::timedelta_tag>)
++        && sizeof(T) == sizeof(int64_t)
++        && sizeof(npy_intp) == sizeof(int64_t)
++    ) {
++        /*
++         * datetime64/timedelta64 are int64 with NaT (INT64_MIN) sorting last
++         * in both directions.  Sort a copy of the values as keys with a SIMD
++         * key-value sort of (key, arg), which is much faster than an indirect
++         * argsort since it works on contiguous memory.  Ascending remaps the
++         * keys as key = (uint64)v - 1: NaT becomes INT64_MAX while all other
++         * values keep their relative order and stay distinct.  Descending
++         * needs no remap since NaT is already the smallest int64.
++         */
++        void (*dispfunc)(int64_t*, npy_intp*, npy_intp, bool) = nullptr;
++        #include "x86_simd_argsort.dispatch.h"
++        NPY_CPU_DISPATCH_CALL_XB(dispfunc = np::qsort_simd::template KVQSort, <int64_t>);
++        if (dispfunc && num > 1) {
++            const int64_t *v = reinterpret_cast<const int64_t *>(start);
++            int64_t *key = (int64_t *)PyMem_RawMalloc(num * sizeof(int64_t));
++            if (key != NULL) {
++                if constexpr (reverse) {
++                    memcpy(key, v, num * sizeof(int64_t));
++                }
++                else {
++                    for (npy_intp i = 0; i < num; i++) {
++                        key[i] = (int64_t)((uint64_t)v[i] - 1u);
++                    }
++                }
++                (*dispfunc)(key, arg, num, reverse);
++                PyMem_RawFree(key);
++                return true;
++            }
++        }
++    }
+ #endif // __CYGWIN__
+     (void)start; (void)arg; (void)num; // to avoid unused arg warn
+     return false;
+diff --git a/numpy/_core/src/npysort/x86_simd_argsort.dispatch.cpp b/numpy/_core/src/npysort/x86_simd_argsort.dispatch.cpp
+index 2a6a86408ab..0b58fad4944 100644
+--- a/numpy/_core/src/npysort/x86_simd_argsort.dispatch.cpp
++++ b/numpy/_core/src/npysort/x86_simd_argsort.dispatch.cpp
+@@ -28,6 +28,17 @@ namespace np { namespace qsort_simd {
+     DISPATCH_ARG_METHODS(int64_t)
+     DISPATCH_ARG_METHODS(double)
+ 
++#if NPY_SIZEOF_INTP == 8
++/*
++ * The int64 key-value sort needs 64-bit indices, so it is only provided
++ * where npy_intp is 64-bit; 32-bit builds keep the existing argsort path.
++ */
++template<> void NPY_CPU_DISPATCH_CURFX(KVQSort)(int64_t* key, npy_intp *val, npy_intp size, bool reverse)
++{
++    x86simdsortStatic::keyvalue_qsort(key, reinterpret_cast<uint64_t*>(val), (size_t)size, false, reverse);
++}
++#endif
++
+ }} // namespace np::simd
+ 
+ #endif // __CYGWIN__
+diff --git a/numpy/_core/src/npysort/x86_simd_qsort.hpp b/numpy/_core/src/npysort/x86_simd_qsort.hpp
+index c38411ade83..6437d164f58 100644
+--- a/numpy/_core/src/npysort/x86_simd_qsort.hpp
++++ b/numpy/_core/src/npysort/x86_simd_qsort.hpp
+@@ -13,6 +13,9 @@ NPY_CPU_DISPATCH_DECLARE(template <typename T> void QSelect, (T* arr, npy_intp n
+ #include "x86_simd_argsort.dispatch.h"
+ NPY_CPU_DISPATCH_DECLARE(template <typename T> void ArgQSort, (T *arr, npy_intp* arg, npy_intp size, bool reverse))
+ NPY_CPU_DISPATCH_DECLARE(template <typename T> void ArgQSelect, (T *arr, npy_intp* arg, npy_intp kth, npy_intp size, bool reverse))
++// Unstable key-value sort: sorts ``key`` (descending if ``reverse``) and
++// applies the same permutation to ``val``.  ``key`` is overwritten.
++NPY_CPU_DISPATCH_DECLARE(template <typename T> void KVQSort, (T *key, npy_intp* val, npy_intp size, bool reverse))
+ 
+ #include "x86_simd_qsort_16bit.dispatch.h"
+ NPY_CPU_DISPATCH_DECLARE(template <typename T> void QSort, (T *arr, npy_intp size, bool reverse))
+diff --git a/numpy/_core/tests/test_datetime.py b/numpy/_core/tests/test_datetime.py
+index 44c6b3079ba..a6352cce401 100644
+--- a/numpy/_core/tests/test_datetime.py
++++ b/numpy/_core/tests/test_datetime.py
+@@ -3468,3 +3468,36 @@ class custom:
+         assert item.__lt__(obj) is NotImplemented
+         assert item.__ge__(obj) is NotImplemented
+         assert item.__gt__(obj) is NotImplemented
++
++
++@pytest.mark.parametrize("dtype", ["M8[ms]", "M8[s]", "M8[ns]",
++                                   "m8[ms]", "m8[s]"])
++@pytest.mark.parametrize("n", [0, 1, 2, 17, 1000, 200001])
++@pytest.mark.parametrize("nat", ["none", "some", "one", "ends", "all"])
++@pytest.mark.parametrize("descending", [False, True])
++def test_default_argsort_datetime_simd(dtype, n, nat, descending):
++    # Default datetime/timedelta argsort may use a SIMD key-value sort with
++    # NaT remapped to sort last; it must produce a valid sort permutation,
++    # with NaT last in both directions.
++    rng = np.random.default_rng(n)
++    a = rng.integers(-2**62, 2**62, n).view(dtype)
++    NaT = np.array("NaT", dtype=dtype)
++    if n > 3:
++        a[1] = np.array(-2**63 + 1, dtype="i8").view(dtype)
++        a[2] = np.array(2**63 - 1, dtype="i8").view(dtype)
++    if n:
++        if nat == "some":
++            a[::7] = NaT
++        elif nat == "one":
++            a[n // 2] = NaT
++        elif nat == "ends":
++            a[0] = a[-1] = NaT
++        elif nat == "all":
++            a[:] = NaT
++    p = np.argsort(a, descending=descending, stable=False)
++    assert_array_equal(np.sort(p), np.arange(n))
++    expected = np.sort(a, kind="stable")
++    if descending:
++        isnat = np.isnat(expected)
++        expected = np.concatenate([expected[~isnat][::-1], expected[isnat]])
++    assert_array_equal(a[p].view("i8"), expected.view("i8"))

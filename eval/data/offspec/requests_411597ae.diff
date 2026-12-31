@@ -1,0 +1,77 @@
+diff --git a/src/requests/models.py b/src/requests/models.py
+index 17b39cd1b3..a594b8e95c 100644
+--- a/src/requests/models.py
++++ b/src/requests/models.py
+@@ -242,7 +242,8 @@ def _encode_files(
+             else:
+                 fdata = fp
+ 
+-            rf = RequestField(name=k, data=fdata, filename=fn, headers=fh)
++            # urllib3 accepts a utf-8 bytes filename but types str only
++            rf = RequestField(name=k, data=fdata, filename=fn, headers=fh)  # type: ignore[arg-type]
+             rf.make_multipart(content_type=ft)
+             new_fields.append(rf)
+ 
+diff --git a/src/requests/utils.py b/src/requests/utils.py
+index fff6edf4be..de03fc9136 100644
+--- a/src/requests/utils.py
++++ b/src/requests/utils.py
+@@ -280,11 +280,20 @@ def get_netrc_auth(
+         pass
+ 
+ 
+-def guess_filename(obj: Any) -> str | None:
++def guess_filename(obj: Any) -> bytes | str | None:
+     """Tries to guess the filename of the given object."""
+     name = getattr(obj, "name", None)
+-    if name and isinstance(name, (str, bytes)) and name[0] != "<" and name[-1] != ">":
+-        return os.path.basename(name)  # type: ignore[return-value]  # urllib3 accepts bytes but types str only
++    if name:
++        # Type checkers can't resolve type without returning inside the isinstance block
++        if isinstance(name, str) and (
++            not name.startswith("<") and not name.endswith(">")
++        ):
++            return os.path.basename(name)
++        elif isinstance(name, bytes) and (
++            not name.startswith(b"<") and not name.endswith(b">")
++        ):
++            return os.path.basename(name)
++    return None
+ 
+ 
+ def extract_zipped_paths(path: str) -> str:
+diff --git a/tests/test_utils.py b/tests/test_utils.py
+index 091a9fd6f3..0bbe5a4213 100644
+--- a/tests/test_utils.py
++++ b/tests/test_utils.py
+@@ -5,6 +5,7 @@
+ import zipfile
+ from collections import deque
+ from io import BytesIO
++from types import SimpleNamespace
+ from unittest import mock
+ 
+ import pytest
+@@ -320,7 +321,12 @@ def test_invalid(self):
+ class TestGuessFilename:
+     @pytest.mark.parametrize(
+         "value",
+-        (1, type("Fake", (object,), {"name": 1})()),
++        (
++            1,
++            SimpleNamespace(name=1),
++            SimpleNamespace(name="<stdin>"),
++            SimpleNamespace(name=b"<stdin>"),
++        ),
+     )
+     def test_guess_filename_invalid(self, value):
+         assert guess_filename(value) is None
+@@ -333,7 +339,7 @@ def test_guess_filename_invalid(self, value):
+         ),
+     )
+     def test_guess_filename_valid(self, value, expected_type):
+-        obj = type("Fake", (object,), {"name": value})()
++        obj = SimpleNamespace(name=value)
+         result = guess_filename(obj)
+         assert result == value
+         assert isinstance(result, expected_type)

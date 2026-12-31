@@ -1,0 +1,6 @@
+case,values,threshold,expected,why
+all_above,0.01|0.02,0.0075,1.0,both scores exceed the threshold
+none_above,0.001|0.002,0.0075,0.0,neither score reaches the threshold
+half,0.01|0.001,0.0075,0.5,one of two scores is above
+boundary_excluded,0.0075|0.008,0.0075,0.5,equal to the threshold does not count since the gate fires strictly above
+empty,,0.0075,0.0,no scores is zero rather than an error
