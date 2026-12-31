@@ -1,0 +1,6 @@
+case,text,expected,why
+domain_terms,ledger immutable oversight justification,immutable|justification|ledger|oversight,four domain words all survive
+mixed,ledger abcd oversight 12345 return immutable,immutable|ledger|oversight,short then numeric then stop-word tokens are all dropped
+stopwords_dropped,result value client server,,every token is a code stop word
+digits_dropped,123456 789012,,purely numeric tokens carry no domain signal
+punctuation_split,"ledger,immutable;oversight",immutable|ledger|oversight,non-alphanumeric runs split tokens apart
