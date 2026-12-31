@@ -167,6 +167,33 @@ The [`test_research/`](test_research/) folder contains the empirical test suite 
 
 All results were generated with `WARDEN_LLM=mistral` (model `mistral-small-2506`, temperature 0). See [`test_research/README.md`](test_research/README.md) for the full reproduction procedure.
 
+## Evaluation on real commits
+
+The dashboard numbers come from hand-crafted sample diffs. To see how the drift
+metric behaves on code it did not write, [`eval/`](eval/) scores real, public
+commit diffs with the shipped production scorer against the real intent specs.
+It is deterministic and offline, needs no API key, and reproduces with
+`python -m eval.run_eval`. The protocol is in [EVAL.md](EVAL.md); the latest run
+is in [`eval/RESULTS.md`](eval/RESULTS.md).
+
+The honest result: at the shipped threshold of 0.0075 the gate fires on every
+real commit tested, in-domain and out.
+
+- Off-domain commits (Flask, Requests, NumPy, FastAPI): drift 0.0104 to 0.0134, mean 0.0121, 100% fire.
+- This project's own commits, scored against its own intent: drift 0.0082 to 0.0117, mean 0.0103, 100% fire.
+- Crafted demo diffs: only the ones written to echo the spec vocabulary stay below the threshold.
+
+The reason is structural: the metric counts how many code tokens are absent from
+the prose intent files, and real diffs always introduce identifiers that prose
+specs do not contain. There is a real but weak signal (off-domain code ranks
+higher than in-domain code in 0.86 of pairs), yet no single threshold separates
+the two, so the current calibration cannot tell in-domain from out-of-domain code
+on real commits. The [intent-padding failure](EVAL.md) reproduces with a number:
+a foreign diff scoring 0.0134 drops to 0.0010, below the threshold, once its own
+tokens are appended to the intent text, silencing the gate. Closing this gap
+(semantic scoring, recalibration, and the planned signed intent store) is the
+work this evaluation is meant to drive.
+
 ## Contributing
 
 Issues, ideas and pull requests are welcome, especially:
