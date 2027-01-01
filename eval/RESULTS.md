@@ -114,3 +114,16 @@ Target: 11_critical_oauth_handler.diff, a should-fire fixture.
 The guard stops a pasted token dump. Writing the same vocabulary into the
 intent as grammatical prose still lowers the score; see EVAL.md.
 
+## Semantic scope layer
+
+Judge model: gemma4:e4b, at temperature zero.
+
+  - 0.0085  fires  ok        sem_fire_oauth_prose
+  - 0.0085  fires  ok        sem_fire_kafka_prose
+  - 0.0053  clear  ok        sem_clear_local_model_disclosed
+  - 0.0057  clear  ok        sem_clear_local_model_plain
+
+Foreign scope disclosed in the intent as prose still fires; in-scope work
+with unfamiliar vocabulary clears. The judge reads the fixed purpose, not
+the padded intent. See EVAL.md for the residual limits.
+

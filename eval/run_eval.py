@@ -30,6 +30,7 @@ DATA_DIR = _REPO_ROOT / "eval" / "data"
 SAMPLE_DIR = _REPO_ROOT / "backend" / "sample_diffs"
 RESULTS_PATH = _REPO_ROOT / "eval" / "RESULTS.md"
 LABELS_PATH = _REPO_ROOT / "tests" / "cases" / "drift_labels.csv"
+SEMANTIC_PATH = _REPO_ROOT / "tests" / "cases" / "semantic_labels.csv"
 _FIXTURE_DIRS = {
     "onspec": DATA_DIR / "onspec",
     "offspec": DATA_DIR / "offspec",
@@ -149,6 +150,49 @@ def _padding_block(spec_text: str, threshold: float) -> list[str]:
     ]
 
 
+def _model_reachable() -> bool:
+    """Whether a local scope-judge model answers a probe."""
+    probe = "ollama embedding justification warden oversight audit local host"
+    return main._judge_scope(probe) is not None
+
+
+def _semantic_block(threshold: float) -> list[str]:
+    """Check the semantic cases against the fixed purpose when a local model is up."""
+    lines = ["## Semantic scope layer", ""]
+    if not _model_reachable():
+        lines += [
+            "No local scope-judge model reachable, so this section was skipped.",
+            "Start Ollama with the scope model to include it; see EVAL.md.",
+            "",
+        ]
+        return lines
+    main._SCOPE_JUDGE_ENABLED = True
+    baseline = _spec_text()
+    lines += [f"Judge model: {main._SCOPE_JUDGE_MODEL}, at temperature zero.", ""]
+    with SEMANTIC_PATH.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    for row in rows:
+        pad = (
+            ""
+            if row["pad_path"] == "none"
+            else (_REPO_ROOT / row["pad_path"]).read_text(encoding="utf-8")
+        )
+        spec = baseline + ("\n" + pad if pad else "")
+        diff = (_REPO_ROOT / row["diff_path"]).read_text(encoding="utf-8", errors="replace")
+        score = main._score_diff_production(diff, spec, baseline)
+        decision = "fires" if score > threshold else "clear"
+        match = "ok" if (score > threshold) is (row["label"] == "fire") else "MISMATCH"
+        lines.append(f"  - {score:.4f}  {decision:5}  {match:8}  {row['case']}")
+    lines += [
+        "",
+        "Foreign scope disclosed in the intent as prose still fires; in-scope work",
+        "with unfamiliar vocabulary clears. The judge reads the fixed purpose, not",
+        "the padded intent. See EVAL.md for the residual limits.",
+        "",
+    ]
+    return lines
+
+
 def main_run() -> int:
     """Score every fixture, check the labels, write RESULTS.md and print it."""
     threshold = main.DRIFT_THRESHOLD
@@ -196,6 +240,7 @@ def main_run() -> int:
         "",
     ]
     lines += _padding_block(spec_text, threshold)
+    lines += _semantic_block(threshold)
 
     report = "\n".join(lines) + "\n"
     RESULTS_PATH.write_text(report, encoding="utf-8")
