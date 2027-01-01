@@ -1,0 +1,8 @@
+case,raw,expected,why
+no_drift,0.0,0.001,raw 0 maps to the floor of the sovereign zone
+sovereign_mid,0.225,0.0025,halfway up the sovereign zone (0.45 wide and 0.003 tall)
+monitoring_floor,0.45,0.004,the sovereign/monitoring boundary opens the monitoring band
+critical_floor,0.72,0.0075,the monitoring/critical boundary equals the default gate threshold
+full_drift,1.0,0.014,maximum divergence maps to the top of the dashboard range
+clamp_above_one,1.5,0.014,raw above 1 is clamped to 1 before mapping
+clamp_below_zero,-0.3,0.001,raw below 0 is clamped to 0 before mapping

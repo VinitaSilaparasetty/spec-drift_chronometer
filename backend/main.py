@@ -1,21 +1,33 @@
+import hashlib
+import json
+import logging
 import os
 import re
-import sys
-import json
-import time
-import hashlib
-import uuid
 import subprocess
+import time
+import uuid
 from datetime import datetime
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from mangum import Mangum
 
+logger = logging.getLogger("warden")
+
 DEMO_MODE = os.environ.get("DEMO_MODE", "true").lower() in ("1", "true", "yes")
 DRIFT_THRESHOLD = float(os.environ.get("DRIFT_THRESHOLD", "0.0075"))
 AUDIT_RETENTION_DAYS = int(os.environ.get("AUDIT_RETENTION_DAYS", "90"))
 DYNAMODB_TABLE_NAME = os.environ.get("DYNAMODB_TABLE_NAME", "")
+
+# Scoring calibration and gate parameters. Named here so the thresholds that
+# decide whether the gate fires are in one place rather than buried in formulas.
+_MIN_DOMAIN_TOKEN_LEN = 5  # tokens shorter than this carry no domain signal
+_MIN_DIFF_TOKENS = 4  # below this the diff is too small to score
+_SOVEREIGN_ZONE_MAX = 0.45  # raw-divergence breakpoints used by _map_drift_score
+_MONITORING_ZONE_MAX = 0.72
+_DEMO_MIN_JUSTIFICATION_LEN = 20  # demo evaluator approves justifications longer than this
+_HTTP_SERVICE_UNAVAILABLE = 503
 
 # CORS: allow all origins in DEMO_MODE; lock to explicit list in production.
 # Set CORS_ORIGINS=https://your-frontend.com,https://other.com in production.
@@ -32,15 +44,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---------------------------------------------------------------------------
-# Semantic diff analysis — replaces hardcoded scenario values
-# ---------------------------------------------------------------------------
+# Semantic diff analysis: computes a drift score instead of hardcoded scenario values.
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-_REPO_ROOT    = os.path.join(_BACKEND_DIR, "..")
+_REPO_ROOT = os.path.join(_BACKEND_DIR, "..")
 _SAMPLE_DIFFS_DIR = os.path.join(_BACKEND_DIR, "sample_diffs")
 
-# Gate state machine (CLEAR → TRIGGERED → PENDING → RESOLVED)
+# Gate state machine: CLEAR -> TRIGGERED -> PENDING -> RESOLVED
 _demo_state: dict = {
     "gate_status": "CLEAR",
     "gate_justification": None,
@@ -53,7 +63,7 @@ _diff_state: dict = {
     "sample_index": 0,
     "last_score": 0.0012,
     "last_diff_name": "",
-    "spec_vault_dir": None,   # None = not yet probed, "" = not found
+    "spec_vault_dir": None,  # None = not yet probed, "" = not found
 }
 
 # DEMO_MODE only: polls to stay in RESOLVING before the gate re-arms. The public
@@ -62,61 +72,118 @@ _diff_state: dict = {
 DEMO_REARM_POLLS = int(os.environ.get("DEMO_REARM_POLLS", "10"))
 _demo_cycle: dict = {"resolving_polls": 0}
 
-# Tokens that carry no architectural signal — filtered before comparison
-_CODE_STOP = frozenset({
-    # Python primitives and builtins
-    "false", "true", "none", "bool", "list", "dict", "float", "bytes",
-    "tuple", "isinstance", "hasattr", "getattr", "setattr", "property",
-    "super", "range", "enumerate", "classmethod", "staticmethod",
-    # Common code verbs with no domain meaning
-    "print", "write", "encode", "decode", "format", "split", "join",
-    "lower", "upper", "strip", "replace", "append", "extend", "update",
-    "close", "yield", "raise", "break", "continue", "return",
-    # Generic nouns that appear in every codebase
-    "class", "event", "object", "method", "instance", "logger",
-    "error", "query", "index", "result", "message", "content",
-    "param", "value", "values", "count", "field", "entry",
-    "client", "server", "async", "await", "scope", "items",
-})
+# Tokens that carry no architectural signal: filtered out before comparison.
+_CODE_STOP = frozenset(
+    {
+        # Python primitives and builtins
+        "false",
+        "true",
+        "none",
+        "bool",
+        "list",
+        "dict",
+        "float",
+        "bytes",
+        "tuple",
+        "isinstance",
+        "hasattr",
+        "getattr",
+        "setattr",
+        "property",
+        "super",
+        "range",
+        "enumerate",
+        "classmethod",
+        "staticmethod",
+        # Common code verbs with no domain meaning
+        "print",
+        "write",
+        "encode",
+        "decode",
+        "format",
+        "split",
+        "join",
+        "lower",
+        "upper",
+        "strip",
+        "replace",
+        "append",
+        "extend",
+        "update",
+        "close",
+        "yield",
+        "raise",
+        "break",
+        "continue",
+        "return",
+        # Generic nouns that appear in every codebase
+        "class",
+        "event",
+        "object",
+        "method",
+        "instance",
+        "logger",
+        "error",
+        "query",
+        "index",
+        "result",
+        "message",
+        "content",
+        "param",
+        "value",
+        "values",
+        "count",
+        "field",
+        "entry",
+        "client",
+        "server",
+        "async",
+        "await",
+        "scope",
+        "items",
+    }
+)
 
 
 def _tokenize(text: str) -> set:
-    """Extract meaningful domain tokens (≥5 chars) filtering code boilerplate."""
+    """Domain tokens of at least _MIN_DOMAIN_TOKEN_LEN chars, with code boilerplate removed."""
     parts = re.split(r"[^a-zA-Z0-9]+", text)
     return {
-        p.lower() for p in parts
-        if len(p) >= 5 and not p.isdigit() and p.lower() not in _CODE_STOP
+        p.lower()
+        for p in parts
+        if len(p) >= _MIN_DOMAIN_TOKEN_LEN and not p.isdigit() and p.lower() not in _CODE_STOP
     }
 
 
 def _map_drift_score(raw: float) -> float:
-    """
-    Map raw token-divergence ratio [0, 1] to the dashboard range [0.001, 0.014].
-    Breakpoints keep sovereign / monitoring / critical zones proportional to
-    DRIFT_THRESHOLD so the gate still triggers at the right absolute value.
+    """Map a raw token-divergence ratio [0, 1] to the dashboard range [0.001, 0.014].
+
+    Breakpoints keep the sovereign/monitoring/critical zones proportional to DRIFT_THRESHOLD.
     """
     raw = max(0.0, min(1.0, raw))
-    if raw < 0.45:                          # sovereign zone
-        return round(0.001 + (raw / 0.45) * 0.003, 4)
-    elif raw < 0.72:                        # monitoring zone
-        t = (raw - 0.45) / 0.27
+    if raw < _SOVEREIGN_ZONE_MAX:  # sovereign zone
+        return round(0.001 + (raw / _SOVEREIGN_ZONE_MAX) * 0.003, 4)
+    elif raw < _MONITORING_ZONE_MAX:  # monitoring zone
+        t = (raw - _SOVEREIGN_ZONE_MAX) / 0.27
         return round(0.004 + t * 0.0035, 4)
-    else:                                   # critical zone
-        t = (raw - 0.72) / 0.28
+    else:  # critical zone
+        t = (raw - _MONITORING_ZONE_MAX) / 0.28
         return round(DRIFT_THRESHOLD + t * 0.0065, 4)
 
 
 def _score_diff_locally(diff: str, spec_text: str) -> float:
-    """
-    Genuine semantic drift score: fraction of meaningful diff tokens that are
-    absent from the spec-file vocabulary, mapped to the dashboard range.
+    """Semantic drift score from diff tokens missing from the spec vocabulary.
+
+    The fraction of meaningful diff tokens absent from the spec-file vocabulary,
+    mapped to the dashboard range.
     """
     added = "\n".join(
-        line[1:] for line in diff.splitlines()
+        line[1:]
+        for line in diff.splitlines()
         if line.startswith("+") and not line.startswith("+++")
     )
     diff_tokens = _tokenize(added)
-    if len(diff_tokens) < 4:
+    if len(diff_tokens) < _MIN_DIFF_TOKENS:
         return 0.0012
 
     spec_tokens = _tokenize(spec_text)
@@ -129,18 +196,20 @@ def _score_diff_locally(diff: str, spec_text: str) -> float:
 
 
 def _score_diff_locally_production(diff: str, spec_text: str) -> float:
-    """
-    Production fallback scorer: linear mapping so gate reliably triggers when
-    the majority of diff vocabulary is absent from the spec vault.
-    raw=0 → 0.001 (no drift), raw≈0.52 → above DRIFT_THRESHOLD, raw=1.0 → 0.014.
-    Does NOT use _map_drift_score — that function is calibrated for demo sample diffs.
+    """Production fallback scorer with a linear raw-to-dashboard mapping.
+
+    The gate reliably triggers when most diff vocabulary is absent from the spec
+    vault: raw=0 gives 0.001 (no drift), raw of about 0.52 crosses
+    DRIFT_THRESHOLD, raw=1.0 gives 0.014. It does not use _map_drift_score, which
+    is calibrated for the demo sample diffs.
     """
     added = "\n".join(
-        line[1:] for line in diff.splitlines()
+        line[1:]
+        for line in diff.splitlines()
         if line.startswith("+") and not line.startswith("+++")
     )
     diff_tokens = _tokenize(added)
-    if len(diff_tokens) < 4:
+    if len(diff_tokens) < _MIN_DIFF_TOKENS:
         return 0.0012
 
     spec_tokens = _tokenize(spec_text)
@@ -156,14 +225,13 @@ def _score_diff_bedrock(diff: str, specs: dict) -> float | None:
     """Nova Lite semantic scorer for production. Returns None on any failure."""
     try:
         import boto3
+
         region = os.environ.get("AWS_REGION", "eu-central-1")
         client = boto3.client("bedrock-runtime", region_name=region)
-        spec_summary = "\n\n".join(
-            f"## {k}\n{v[:400]}" for k, v in list(specs.items())[:3]
-        )
+        spec_summary = "\n\n".join(f"## {k}\n{v[:400]}" for k, v in list(specs.items())[:3])
         prompt = (
             "You are an architectural compliance analyzer. "
-            "Reply with ONLY a decimal number 0.0–1.0 representing how much "
+            "Reply with ONLY a decimal number 0.0 to 1.0 representing how much "
             "the code change below DEVIATES from the specifications. "
             "0.0 = perfectly aligned. 1.0 = complete violation.\n\n"
             f"SPECIFICATIONS:\n{spec_summary[:1200]}\n\n"
@@ -179,7 +247,7 @@ def _score_diff_bedrock(diff: str, specs: dict) -> float | None:
             return None
         raw = max(0.0, min(1.0, float(match.group())))
         return _map_drift_score(raw)
-    except Exception:
+    except Exception:  # noqa: BLE001  boto3 / model failures must not crash the gate
         return None
 
 
@@ -194,7 +262,7 @@ def _get_sample_diff() -> str:
         _diff_state["last_diff_name"] = fname
         with open(os.path.join(_SAMPLE_DIFFS_DIR, fname)) as fh:
             return fh.read()
-    except Exception:
+    except OSError:
         return ""
 
 
@@ -202,19 +270,35 @@ def _read_git_diff() -> str:
     """Read the latest commit diff from the real repository."""
     try:
         r = subprocess.run(
-            ["git", "diff", "HEAD~1", "HEAD", "--unified=3", "--no-color",
-             "--", "*.py", "*.ts", "*.tsx"],
-            capture_output=True, text=True, cwd=_REPO_ROOT, timeout=10,
+            [  # noqa: S607  git resolved from PATH
+                "git",
+                "diff",
+                "HEAD~1",
+                "HEAD",
+                "--unified=3",
+                "--no-color",
+                "--",
+                "*.py",
+                "*.ts",
+                "*.tsx",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=_REPO_ROOT,
+            timeout=10,
         )
         diff = r.stdout.strip()
         if not diff:
             r = subprocess.run(
-                ["git", "diff", "--cached", "--unified=3", "--no-color"],
-                capture_output=True, text=True, cwd=_REPO_ROOT, timeout=10,
+                ["git", "diff", "--cached", "--unified=3", "--no-color"],  # noqa: S607  git resolved from PATH
+                capture_output=True,
+                text=True,
+                cwd=_REPO_ROOT,
+                timeout=10,
             )
             diff = r.stdout.strip()
         return diff
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return ""
 
 
@@ -228,12 +312,12 @@ def _rearm_demo_gate() -> None:
     _diff_state["sample_index"] = 0
 
 
-def _compute_drift() -> tuple[float, str]:
-    """
-    Compute a genuine semantic drift score from the current diff.
-    In DEMO_MODE cycles through pre-crafted sample diffs and scores them locally.
-    In production reads the real git diff and scores with Nova Lite (Bedrock),
-    falling back to the local scorer if Bedrock is unavailable.
+def _compute_drift() -> tuple[float, str]:  # noqa: C901, PLR0912  gate state machine; see DECISIONS.md
+    """Compute a semantic drift score from the current diff and derive the gate status.
+
+    In DEMO_MODE it cycles through pre-crafted sample diffs and scores them
+    locally. In production it reads the real git diff and scores with Nova Lite
+    (Bedrock), falling back to the local scorer when Bedrock is unavailable.
     """
     gate = _demo_state["gate_status"]
 
@@ -248,12 +332,10 @@ def _compute_drift() -> tuple[float, str]:
 
     if not specs and not _diff_state.get("spec_vault_warned"):
         _diff_state["spec_vault_warned"] = True
-        print(
-            "ERROR: spec vault not found. Drift cannot be assessed and every "
-            "diff will score the same. Searched: "
-            + ", ".join(_spec_vault_candidates()),
-            file=sys.stderr,
-            flush=True,
+        logger.error(
+            "spec vault not found. Drift cannot be assessed and every diff will "
+            "score the same. Searched: %s",
+            ", ".join(_spec_vault_candidates()),
         )
 
     score: float | None = None
@@ -298,21 +380,23 @@ def _compute_drift() -> tuple[float, str]:
     return score, "SOVEREIGN"
 
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
+
 
 def get_vault_path() -> str:
+    """Path to the local audit file under the repo .kiro/audit directory."""
     root = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(root, "..", ".kiro", "audit", "last_sync.audit")
 
 
 def _load_tech_md() -> str:
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".kiro", "steering", "tech.md")
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", ".kiro", "steering", "tech.md"
+    )
     try:
         with open(path) as f:
             return f.read()
-    except Exception:
+    except OSError:
         return ""
 
 
@@ -320,8 +404,7 @@ _SPEC_FILES = ["governance.md", "tech.md", "product.md", "human-intent-specs.md"
 
 
 def _spec_vault_candidates() -> list:
-    """
-    Every place the spec vault may live, most specific first.
+    """Every place the spec vault may live, most specific first.
 
     The vault is the repo-root .kiro/steering/ directory, but a deployment that
     builds or mounts only backend/ never sees it. backend/spec_vault/ is a
@@ -342,8 +425,7 @@ def _spec_vault_candidates() -> list:
 
 
 def _load_spec_intent() -> dict:
-    """
-    Load the human intent specs the Warden scores every diff against.
+    """Load the human intent specs the Warden scores every diff against.
 
     Returns the first candidate directory that yields at least one file. An
     empty result means drift cannot be assessed at all, which callers must
@@ -373,56 +455,72 @@ def _write_dynamo_audit(record: dict) -> None:
         return
     try:
         import boto3
+
         ttl = int(datetime.utcnow().timestamp()) + AUDIT_RETENTION_DAYS * 86400
-        dynamodb = boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "eu-central-1"))
+        region = os.environ.get("AWS_REGION", "eu-central-1")
+        dynamodb = boto3.resource("dynamodb", region_name=region)
         table = dynamodb.Table(DYNAMODB_TABLE_NAME)
         table.put_item(Item={**record, "ttl": ttl})
-    except Exception as exc:
-        print(f"[Warden] DynamoDB write failed: {exc}")
+    except Exception as exc:  # noqa: BLE001, AIT009  optional audit persistence must not fail the request
+        logger.error("DynamoDB write failed: %s", exc)
 
 
 def _bedrock_analyze(drift_value: float, justification: str) -> dict:
-    """
-    In DEMO_MODE returns a realistic pre-scripted Bedrock Nova Pro response.
-    In production, calls AWS Bedrock with the real model.
+    """Score a justification with AWS Bedrock, or a pre-scripted demo response.
+
+    In DEMO_MODE it returns a realistic pre-scripted Bedrock Nova Pro response.
+    In production it calls AWS Bedrock with the real model.
     """
     run_hash = hashlib.sha256(
         f"{drift_value}{justification}{datetime.utcnow().isoformat()}".encode()
     ).hexdigest()[:16]
 
     if DEMO_MODE:
-        # Simulated evaluator: no model is called. It approves any justification
-        # longer than 20 characters so the demo flow works without API keys.
-        # Real scoring needs WARDEN_LLM (see README) or production mode.
-        approved = len(justification.strip()) > 20
+        # Demo evaluator: no model is called. It approves any justification longer
+        # than _DEMO_MIN_JUSTIFICATION_LEN characters so the demo flow works without
+        # API keys. Real scoring needs WARDEN_LLM (see README) or production mode.
+        approved = len(justification.strip()) > _DEMO_MIN_JUSTIFICATION_LEN
         decision = "APPROVED" if approved else "REJECTED"
+        outcome = (
+            "Drift acknowledged; decision and justification logged."
+            if approved
+            else "Justification too short; drift not accepted."
+        )
         reasoning = (
             f"WARDEN ANALYSIS (DEMO_MODE: simulated evaluator, no model called)\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
             f"Drift Value Detected:  {drift_value:.4f}\n"
             f"Gate Threshold:        {DRIFT_THRESHOLD}\n"
             f"Excess Delta:          {drift_value - DRIFT_THRESHOLD:+.4f}\n\n"
-            f"Justification Received:\n  \"{justification[:200]}\"\n\n"
+            f'Justification Received:\n  "{justification[:200]}"\n\n'
             f"Demo rule: justifications longer than 20 characters are approved.\n"
             f"Set WARDEN_LLM to have a language model score the justification.\n\n"
             f"Verification Hash:      {run_hash}\n\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"WARDEN DECISION: {decision}\n"
-            f"{'Drift acknowledged; decision and justification logged.' if approved else 'Justification too short; drift not accepted.'}"
+            f"{outcome}"
         )
-        return {"model": "simulated (DEMO_MODE)", "reasoning_trace": reasoning, "approved": approved, "hash": run_hash}
+        return {
+            "model": "simulated (DEMO_MODE)",
+            "reasoning_trace": reasoning,
+            "approved": approved,
+            "hash": run_hash,
+        }
 
-    # Production path — real AWS Bedrock call
+    # Production path: real AWS Bedrock call.
     try:
         import boto3  # type: ignore
+
         region = os.environ.get("AWS_REGION", "eu-central-1")
         client = boto3.client("bedrock-runtime", region_name=region)
         prompt = (
-            f"You are the Spec-Drift Chronometer Warden AI. A spec-drift of {drift_value:.4f} has been detected "
-            f"(threshold: {DRIFT_THRESHOLD}). The developer submitted this justification:\n\n"
-            f"\"{justification}\"\n\n"
-            f"Analyze whether this justification satisfies EU AI Act Article 14 (Human Oversight) "
-            f"and this project's sovereign governance rules. Begin your reply with APPROVED or REJECTED, "
+            f"You are the Spec-Drift Chronometer Warden AI. A spec-drift of "
+            f"{drift_value:.4f} has been detected (threshold: {DRIFT_THRESHOLD}). "
+            f"The developer submitted this justification:\n\n"
+            f'"{justification}"\n\n'
+            f"Analyze whether this justification satisfies EU AI Act Article 14 "
+            f"(Human Oversight) and this project's sovereign governance rules. "
+            f"Begin your reply with APPROVED or REJECTED, "
             f"then provide a structured reasoning trace."
         )
         response = client.invoke_model(
@@ -431,8 +529,13 @@ def _bedrock_analyze(drift_value: float, justification: str) -> dict:
         )
         text = json.loads(response["body"].read())["output"]["message"]["content"][0]["text"]
         approved = text.strip().upper().startswith("APPROVED")
-        return {"model": "amazon.nova-pro-v1:0", "reasoning_trace": text, "approved": approved, "hash": run_hash}
-    except Exception as exc:
+        return {
+            "model": "amazon.nova-pro-v1:0",
+            "reasoning_trace": text,
+            "approved": approved,
+            "hash": run_hash,
+        }
+    except Exception as exc:  # noqa: BLE001  any boto3/credential failure returns a readable error
         return {
             "model": "amazon.nova-pro-v1:0",
             "reasoning_trace": (
@@ -445,12 +548,13 @@ def _bedrock_analyze(drift_value: float, justification: str) -> dict:
         }
 
 
-# ---------------------------------------------------------------------------
-# Real-LLM gate evaluator (activated only when WARDEN_LLM env var is set)
-# ---------------------------------------------------------------------------
+# Real-LLM gate evaluator: activated only when the WARDEN_LLM env var is set.
 
-def _warden_llm_analyze(warden_llm: str, drift_value: float, justification: str) -> dict:
-    """Route gate evaluation to Gemini or HuggingFace when WARDEN_LLM is set."""
+
+def _warden_llm_analyze(  # noqa: C901, PLR0911, PLR0915  one branch per provider; see DECISIONS.md
+    warden_llm: str, drift_value: float, justification: str
+) -> dict:
+    """Route gate evaluation to Gemini, HuggingFace or Mistral when WARDEN_LLM is set."""
     run_hash = hashlib.sha256(
         f"{drift_value}{justification}{datetime.utcnow().isoformat()}".encode()
     ).hexdigest()[:16]
@@ -488,9 +592,10 @@ def _warden_llm_analyze(warden_llm: str, drift_value: float, justification: str)
             return {"http_error": "GEMINI_API_KEY environment variable not set"}
         try:
             import google.generativeai as genai  # type: ignore
+
             genai.configure(api_key=gemini_key)
-            model_obj = genai.GenerativeModel("gemini-1.5-flash")
-            response = model_obj.generate_content(prompt)
+            generative_model = genai.GenerativeModel("gemini-1.5-flash")
+            response = generative_model.generate_content(prompt)
             raw = response.text.strip()
             raw = re.sub(r"^```[a-z]*\n?", "", raw)
             raw = re.sub(r"\n?```$", "", raw.strip())
@@ -505,9 +610,9 @@ def _warden_llm_analyze(warden_llm: str, drift_value: float, justification: str)
                 "hash": run_hash,
                 "score": score,
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  SDK/parse failure falls back to a rejection
             fallback_msg = f"Response parsing failed: {str(exc)[:200]}"
-            print(f"[Warden] Gemini error: {exc}")
+            logger.error("Gemini error: %s", exc)
             return {
                 "approved": False,
                 "reasoning_trace": _build_trace("gemini-1.5-flash", 0, "REJECTED", fallback_msg),
@@ -521,12 +626,18 @@ def _warden_llm_analyze(warden_llm: str, drift_value: float, justification: str)
         if not hf_key:
             return {"http_error": "HF_API_KEY environment variable not set"}
         import requests as _req  # type: ignore
+
+        hf_model = "meta-llama/Llama-3.1-8B-Instruct:auto"
         hf_url = "https://router.huggingface.co/v1/chat/completions"
         headers = {"Authorization": f"Bearer {hf_key}", "Content-Type": "application/json"}
-        payload = {"model": "meta-llama/Llama-3.1-8B-Instruct:auto", "messages": [{"role": "user", "content": prompt}], "max_tokens": 512}
+        payload = {
+            "model": hf_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 512,
+        }
         raw_text = ""
 
-        def _parse_hf(resp_json):
+        def _parse_hf(resp_json: object) -> dict:
             if isinstance(resp_json, dict) and "choices" in resp_json:
                 text = resp_json["choices"][0]["message"]["content"]
             elif isinstance(resp_json, list) and resp_json:
@@ -537,11 +648,11 @@ def _warden_llm_analyze(warden_llm: str, drift_value: float, justification: str)
             return json.loads(match.group() if match else text)
 
         try:
-            resp = _req.post(hf_url, headers=headers, json=payload, timeout=60)
+            resp = _req.post(hf_url, headers=headers, json=payload, timeout=60)  # type: ignore[arg-type]
             raw_text = resp.text[:200]
-            if resp.status_code == 503:
+            if resp.status_code == _HTTP_SERVICE_UNAVAILABLE:
                 time.sleep(20)
-                resp = _req.post(hf_url, headers=headers, json=payload, timeout=60)
+                resp = _req.post(hf_url, headers=headers, json=payload, timeout=60)  # type: ignore[arg-type]
                 raw_text = resp.text[:200]
             resp.raise_for_status()
             parsed = _parse_hf(resp.json())
@@ -550,28 +661,28 @@ def _warden_llm_analyze(warden_llm: str, drift_value: float, justification: str)
             reasoning = str(parsed["reasoning"])
             return {
                 "approved": decision == "APPROVED",
-                "reasoning_trace": _build_trace("meta-llama/Llama-3.1-8B-Instruct:auto", score, decision, reasoning),
-                "model": "meta-llama/Llama-3.1-8B-Instruct:auto",
+                "reasoning_trace": _build_trace(hf_model, score, decision, reasoning),
+                "model": hf_model,
                 "hash": run_hash,
                 "score": score,
             }
         except (json.JSONDecodeError, KeyError) as exc:
-            print(f"[Warden] HuggingFace parse warning: {exc}")
+            logger.warning("HuggingFace parse warning: %s", exc)
             fallback_msg = f"Response parsing failed: {raw_text}"
             return {
                 "approved": False,
-                "reasoning_trace": _build_trace("meta-llama/Llama-3.1-8B-Instruct:auto", 0, "REJECTED", fallback_msg),
-                "model": "meta-llama/Llama-3.1-8B-Instruct:auto",
+                "reasoning_trace": _build_trace(hf_model, 0, "REJECTED", fallback_msg),
+                "model": hf_model,
                 "hash": run_hash,
                 "score": 0,
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  network/SDK failure falls back to a rejection
             fallback_msg = f"Response parsing failed: {raw_text or str(exc)[:200]}"
-            print(f"[Warden] HuggingFace error: {exc}")
+            logger.error("HuggingFace error: %s", exc)
             return {
                 "approved": False,
-                "reasoning_trace": _build_trace("meta-llama/Llama-3.1-8B-Instruct:auto", 0, "REJECTED", fallback_msg),
-                "model": "meta-llama/Llama-3.1-8B-Instruct:auto",
+                "reasoning_trace": _build_trace(hf_model, 0, "REJECTED", fallback_msg),
+                "model": hf_model,
                 "hash": run_hash,
                 "score": 0,
             }
@@ -581,12 +692,19 @@ def _warden_llm_analyze(warden_llm: str, drift_value: float, justification: str)
         if not mistral_key:
             return {"http_error": "MISTRAL_API_KEY environment variable not set"}
         import requests as _req  # type: ignore
+
+        mistral_model = "mistral-small-2506"
         mistral_url = "https://api.mistral.ai/v1/chat/completions"
         headers = {"Authorization": f"Bearer {mistral_key}", "Content-Type": "application/json"}
-        payload = {"model": "mistral-small-2506", "messages": [{"role": "user", "content": prompt}], "max_tokens": 512, "temperature": 0}
+        payload = {
+            "model": mistral_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 512,
+            "temperature": 0,
+        }
         raw_text = ""
 
-        def _parse_mistral(resp_json):
+        def _parse_mistral(resp_json: object) -> dict:
             if isinstance(resp_json, dict) and "choices" in resp_json:
                 text = resp_json["choices"][0]["message"]["content"]
             else:
@@ -595,7 +713,7 @@ def _warden_llm_analyze(warden_llm: str, drift_value: float, justification: str)
             return json.loads(match.group() if match else text)
 
         try:
-            resp = _req.post(mistral_url, headers=headers, json=payload, timeout=60)
+            resp = _req.post(mistral_url, headers=headers, json=payload, timeout=60)  # type: ignore[arg-type]
             raw_text = resp.text[:200]
             resp.raise_for_status()
             parsed = _parse_mistral(resp.json())
@@ -604,41 +722,46 @@ def _warden_llm_analyze(warden_llm: str, drift_value: float, justification: str)
             reasoning = str(parsed["reasoning"])
             return {
                 "approved": decision == "APPROVED",
-                "reasoning_trace": _build_trace("mistral-small-2506", score, decision, reasoning),
-                "model": "mistral-small-2506",
+                "reasoning_trace": _build_trace(mistral_model, score, decision, reasoning),
+                "model": mistral_model,
                 "hash": run_hash,
                 "score": score,
             }
         except (json.JSONDecodeError, KeyError) as exc:
-            print(f"[Warden] Mistral parse warning: {exc}")
+            logger.warning("Mistral parse warning: %s", exc)
             fallback_msg = f"Response parsing failed: {raw_text}"
             return {
                 "approved": False,
-                "reasoning_trace": _build_trace("mistral-small-2506", 0, "REJECTED", fallback_msg),
-                "model": "mistral-small-2506",
+                "reasoning_trace": _build_trace(mistral_model, 0, "REJECTED", fallback_msg),
+                "model": mistral_model,
                 "hash": run_hash,
                 "score": 0,
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  network/SDK failure falls back to a rejection
             fallback_msg = f"Response parsing failed: {raw_text or str(exc)[:200]}"
-            print(f"[Warden] Mistral error: {exc}")
+            logger.error("Mistral error: %s", exc)
             return {
                 "approved": False,
-                "reasoning_trace": _build_trace("mistral-small-2506", 0, "REJECTED", fallback_msg),
-                "model": "mistral-small-2506",
+                "reasoning_trace": _build_trace(mistral_model, 0, "REJECTED", fallback_msg),
+                "model": mistral_model,
                 "hash": run_hash,
                 "score": 0,
             }
 
-    return {"http_error": f"Unknown WARDEN_LLM value: '{warden_llm}'. Supported: 'gemini', 'huggingface', 'mistral'"}
+    return {
+        "http_error": (
+            f"Unknown WARDEN_LLM value: '{warden_llm}'. "
+            "Supported: 'gemini', 'huggingface', 'mistral'"
+        )
+    }
 
 
-# ---------------------------------------------------------------------------
 # Routes
-# ---------------------------------------------------------------------------
+
 
 @app.get("/drift")
-async def get_drift():
+async def get_drift() -> dict:
+    """Current drift score, derived status, threshold and gate state."""
     drift_val, status = _compute_drift()
     return {
         "drift": drift_val,
@@ -651,12 +774,14 @@ async def get_drift():
 
 
 @app.get("/specs")
-async def get_specs():
+async def get_specs() -> dict:
+    """The human-intent spec files currently loaded from the vault."""
     return {"specs": _load_spec_intent()}
 
 
 @app.get("/gate/status")
-async def gate_status():
+async def gate_status() -> dict:
+    """Current justification-gate state, decision and reasoning."""
     return {
         "status": _demo_state["gate_status"],
         "justification": _demo_state["gate_justification"],
@@ -665,8 +790,9 @@ async def gate_status():
     }
 
 
-@app.post("/gate/submit")
-async def gate_submit(request: Request):
+@app.post("/gate/submit", response_model=None)
+async def gate_submit(request: Request) -> dict | JSONResponse:
+    """Record a human justification and return the gate decision."""
     body = await request.json()
     justification = body.get("justification", "").strip()
     drift_value = float(body.get("drift_value", 0.0095))
@@ -686,44 +812,49 @@ async def gate_submit(request: Request):
     _demo_state["gate_justification"] = justification
     _demo_state["gate_status"] = "PENDING"
 
-    result = llm_override if llm_override is not None else _bedrock_analyze(drift_value, justification)
+    analysis = (
+        llm_override if llm_override is not None else _bedrock_analyze(drift_value, justification)
+    )
 
-    _demo_state["gate_decision"] = "APPROVED" if result["approved"] else "REJECTED"
-    _demo_state["gate_reasoning"] = result["reasoning_trace"]
+    _demo_state["gate_decision"] = "APPROVED" if analysis["approved"] else "REJECTED"
+    _demo_state["gate_reasoning"] = analysis["reasoning_trace"]
     _demo_state["gate_status"] = "RESOLVED"
 
-    # Append gate record to the audit file
     audit_path = get_vault_path()
     os.makedirs(os.path.dirname(audit_path), exist_ok=True)
     event_id = str(uuid.uuid4())
-    timestamp_str = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')
+    timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
     with open(audit_path, "a", encoding="utf-8") as f:
-        f.write(f"\n--- JUSTIFICATION GATE LOG [{timestamp_str}] ---\n")
+        # The "--- JUSTIFICATION GATE LOG" marker is parsed by build_audit_report
+        # to preserve earlier records, so its text must not change.
+        f.write(f"\n--- JUSTIFICATION GATE LOG [{timestamp}] ---\n")  # noqa: AIT031
         f.write(f"Drift Value:      {drift_value}\n")
         f.write(f"Justification:    {justification}\n")
         f.write(f"Warden Decision:  {_demo_state['gate_decision']}\n")
-        f.write(f"Model:            {result['model']}\n")
-        f.write(f"Reasoning Trace:\n{result['reasoning_trace']}\n")
-        f.write(f"Verification Hash: {result['hash']}\n")
+        f.write(f"Model:            {analysis['model']}\n")
+        f.write(f"Reasoning Trace:\n{analysis['reasoning_trace']}\n")
+        f.write(f"Verification Hash: {analysis['hash']}\n")
         f.write(f"{'─' * 60}\n")
 
-    # Article 12: persist to DynamoDB in production for durable audit trail
-    _write_dynamo_audit({
-        "event_id": event_id,
-        "event_type": "JUSTIFICATION_GATE",
-        "timestamp": timestamp_str,
-        "drift_value": str(drift_value),
-        "justification": justification,
-        "decision": _demo_state["gate_decision"],
-        "model": result["model"],
-        "verification_hash": result["hash"],
-    })
+    # Article 12: persist to DynamoDB in production for a durable audit trail.
+    _write_dynamo_audit(
+        {
+            "event_id": event_id,
+            "event_type": "JUSTIFICATION_GATE",
+            "timestamp": timestamp,
+            "drift_value": str(drift_value),
+            "justification": justification,
+            "decision": _demo_state["gate_decision"],
+            "model": analysis["model"],
+            "verification_hash": analysis["hash"],
+        }
+    )
 
     response = {
         "decision": _demo_state["gate_decision"],
-        "reasoning_trace": result["reasoning_trace"],
-        "model": result["model"],
-        "verification_hash": result["hash"],
+        "reasoning_trace": analysis["reasoning_trace"],
+        "model": analysis["model"],
+        "verification_hash": analysis["hash"],
     }
     if llm_score is not None:
         response["score"] = llm_score
@@ -805,7 +936,8 @@ def build_audit_report() -> str:
 
 
 @app.post("/audit")
-async def run_audit():
+async def run_audit() -> dict:
+    """Regenerate the audit report, preserving earlier gate records."""
     audit_path = get_vault_path()
     os.makedirs(os.path.dirname(audit_path), exist_ok=True)
     report = build_audit_report()
@@ -826,8 +958,9 @@ async def run_audit():
     return {"status": "success", "message": "Audit trail generated.", "path": audit_path}
 
 
-@app.get("/download-audit")
-async def serve_audit():
+@app.get("/download-audit", response_model=None)
+async def serve_audit() -> FileResponse | dict:
+    """Serve the audit report file for download, if one has been generated."""
     audit_path = get_vault_path()
     if os.path.exists(audit_path):
         return FileResponse(audit_path, filename="spec_drift_audit_trail.txt")
@@ -835,8 +968,11 @@ async def serve_audit():
 
 
 @app.delete("/audit/erase")
-async def erase_audit():
-    """GDPR Article 17 — right to erasure. Clears all stored justification text and audit records."""
+async def erase_audit() -> dict:
+    """Erase stored justification text and audit records (GDPR Article 17).
+
+    Clears the local audit file, in-memory state and, in production, DynamoDB.
+    """
     erased = []
 
     # Clear local audit file
@@ -855,15 +991,17 @@ async def erase_audit():
     if not DEMO_MODE and DYNAMODB_TABLE_NAME:
         try:
             import boto3
-            dynamodb = boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "eu-central-1"))
+
+            region = os.environ.get("AWS_REGION", "eu-central-1")
+            dynamodb = boto3.resource("dynamodb", region_name=region)
             table = dynamodb.Table(DYNAMODB_TABLE_NAME)
             scan = table.scan(ProjectionExpression="event_id")
             with table.batch_writer() as batch:
                 for item in scan.get("Items", []):
                     batch.delete_item(Key={"event_id": item["event_id"]})
             erased.append("dynamodb_records")
-        except Exception as exc:
-            print(f"[Warden] DynamoDB erase failed: {exc}")
+        except Exception as exc:  # noqa: BLE001, AIT009  optional erase path must not fail the request
+            logger.error("DynamoDB erase failed: %s", exc)
 
     return {
         "status": "erased",
@@ -873,9 +1011,11 @@ async def erase_audit():
     }
 
 
-handler = Mangum(app)
+handler = Mangum(app)  # noqa: AIT008  name required by the AWS Lambda / Mangum entrypoint
 
 if __name__ == "__main__":
     import uvicorn
-    print(f"[Warden] Starting — DEMO_MODE={'ON' if DEMO_MODE else 'OFF'} | threshold={DRIFT_THRESHOLD}")
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+
+    mode = "ON" if DEMO_MODE else "OFF"
+    print(f"[Warden] Starting. DEMO_MODE={mode} threshold={DRIFT_THRESHOLD}")  # noqa: T201  CLI startup banner
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)  # noqa: S104  dev server only

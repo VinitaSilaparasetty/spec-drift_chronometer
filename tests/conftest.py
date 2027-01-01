@@ -3,11 +3,12 @@ import sys
 
 import pytest
 
-# The backend is a single module in backend/; make it importable.
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
+# backend/ ships as a flat module rather than an installed package, so its
+# directory has to be added to the import path before the tests can import it.
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))  # noqa: AIT027
 
 # Tests run against the demo configuration: no cloud account, no API keys.
-os.environ["DEMO_MODE"] = "true"
+os.environ["DEMO_MODE"] = "true"  # noqa: AIT032
 os.environ.pop("WARDEN_LLM", None)
 
 import main  # noqa: E402

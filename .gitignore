@@ -32,6 +32,13 @@ ENV/
 build/
 dist/
 
+# Code-quality kit caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
 # Node.js (UI/Lambda Stack)
 node_modules/
 npm-debug.log*
