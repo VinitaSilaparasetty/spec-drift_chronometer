@@ -192,12 +192,36 @@ Two things stay honest in the numbers:
   guarantee on commits at large, and a faithful change that happens to use
   unfamiliar vocabulary can still false-fire. Lexical novelty cannot tell a
   faithful change from a drifting one once both are dominated by code
-  identifiers; that needs semantic scoring, which is the next step.
-- The intent-padding guard stops the mechanical attack, not every attack.
-  Pasting a change's own tokens into the intent as a dump line no longer silences
-  the gate: a should-fire diff stays at 0.0109 before and after. Writing the same
-  vocabulary into the intent as grammatical prose still lowers the score. That is
-  disclosure as much as evasion, but the gate cannot tell them apart.
+  identifiers; lexical novelty alone cannot, which is why the semantic layer
+  below exists.
+- The intent-padding guard stops a pasted token dump: a should-fire diff stays at
+  0.0109 before and after. Foreign scope written into the intent as fluent prose
+  is handled by the semantic layer instead.
+
+## Semantic scope layer
+
+Padding the intent with a grammatical paragraph describing foreign architecture
+used to lower the lexical score and silence the gate. The semantic layer closes
+that gap by judging a change against a fixed statement of the project's purpose,
+not the editable intent, with a local open model (Ollama, `gemma4:e4b`) at
+temperature zero. It is opt-in and falls back to the lexical score when no model
+is reachable, so the gate never depends on the model being up. The protocol and
+the labels are in [EVAL.md](EVAL.md); the hand labels are in
+[tests/cases/semantic_labels.csv](tests/cases/semantic_labels.csv).
+
+On the semantic cases, an external OAuth provider and an external analytics
+stream still fire even when a fluent paragraph describing each is pasted into the
+intent, while scoring the justification with a local on-host model clears whether
+or not it is disclosed. What stays honest here too:
+
+- The judge is not a blanket gate. On its own it over-fired some ordinary
+  internal code, so it only clears a lexically novel change it reads as in-scope,
+  and raises a lexically clear change only when the intent is padded beyond a
+  trusted baseline. The evaluation supplies that baseline; the live gate gains
+  the clearing behaviour now and full padding resistance once a signed intent
+  baseline is wired in.
+- It can be fooled by paraphrase or adversarial rewording, and a verdict is
+  reproducible only against the same local model build, even at temperature zero.
 
 Unrelated library code (Flask, Requests, NumPy, FastAPI) is kept as an unlabelled
 reference, not as gold: it is foreign to the intent by construction and models

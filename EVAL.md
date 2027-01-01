@@ -73,10 +73,24 @@ The purpose is a fixed statement in the code (`_PURPOSE`), derived from the spec
 but not editable by padding the live intent, so a late prose edit cannot re-scope
 the project. A local open model (Ollama, `gemma4:e4b` by default, at temperature
 zero) judges the change's added lines against that purpose and returns in-scope
-or out-of-scope with a short reason. Out-of-scope raises the drift above the
-gate; in-scope holds it below. The model name and digest are recorded so a
-decision can be re-run. When no local model is reachable the gate falls back to
-the lexical score alone, so it never depends on the model being up.
+or out-of-scope. The layer is opt-in (`WARDEN_SCOPE_JUDGE`), and when no local
+model is reachable the gate falls back to the lexical score alone, so it never
+depends on the model being up.
+
+The judge is not used as a blanket gate, because on its own it over-fires some
+ordinary internal code (it read a latency middleware and a retry around the
+hosted reasoning model as out-of-scope). It adjusts the lexical score in two
+bounded ways instead:
+
+- It clears a lexically novel change it reads as in-scope, which is how in-scope
+  work with unfamiliar vocabulary stays below the gate.
+- It raises a lexically clear change to fire only when the intent has been padded
+  beyond a trusted baseline and the judge reads the change as out-of-scope. The
+  raise is gated on padding because the attack is an intent edited to describe the
+  change being scored; without a baseline (no signed intent store yet) the raise
+  stays off, so the live gate gains the clearing behaviour now and the full
+  padding resistance once a trusted baseline is wired in. The evaluation supplies
+  that baseline, so it measures the resistance directly.
 
 `tests/cases/semantic_labels.csv` is the gold for this layer, each row a
 `(diff, intent pad, label, why)`:

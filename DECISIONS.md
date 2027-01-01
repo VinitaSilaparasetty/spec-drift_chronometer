@@ -102,6 +102,39 @@ token dump but not foreign vocabulary written into the intent as prose. A robust
 fix needs a fixed reference vocabulary or semantic scoring, which is the next
 step, together with the local-model justification gate.
 
+## Semantic scope layer (January 2027)
+
+The dump-line guard stopped a pasted token list but not foreign scope written
+into the intent as fluent prose, which still lowered the lexical score. The
+semantic layer closes that gap by judging a change against a fixed purpose
+statement (`_PURPOSE`) rather than the editable intent.
+
+- The judge is a local open model through Ollama (`gemma4:e4b` by default) at
+  temperature zero. It is opt-in (`WARDEN_SCOPE_JUDGE`) and never required: with
+  no model reachable, `_score_diff_production` returns the lexical score. The
+  model name is recorded for audit; the digest used here is
+  `dc35e8d9c606`.
+- Why it is not a blanket gate: measured on the 24 lexical fixtures plus the 4
+  semantic cases, the judge alone got 24 of 28, but it over-fired four ordinary
+  clear cases, including a latency middleware and a retry around the hosted
+  reasoning model. So the judge only adjusts the lexical decision: it clears a
+  lexically novel change it reads as in-scope, and raises a lexically clear
+  change only when the intent is padded beyond a trusted baseline and the judge
+  reads it out-of-scope. Gated that way it matches all 28 labels.
+- Padding detection needs a trusted baseline. The evaluation supplies the
+  committed spec as the baseline, so it measures the resistance; the live gate
+  passes no baseline yet, so the raise stays off there until a signed intent
+  store is wired in. The clearing behaviour is live now.
+- `gemma4:e4b` is a thinking model, so the judge calls it with `think` off and a
+  small token budget; with thinking on, the one-word answer never arrives within
+  a small budget.
+
+Residual limits, also in EVAL.md: the judge can be fooled by paraphrase or
+adversarial rewording, and can misjudge a boundary change; the gold only samples
+a few. The decision is reproducible only against the same model build, even at
+temperature zero. Scoring the human justification itself with a local model is
+still separate work.
+
 ## Left alone on purpose
 
 - `datetime.utcnow()` raises a `DeprecationWarning` on Python 3.12. Moving to
