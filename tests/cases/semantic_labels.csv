@@ -1,0 +1,5 @@
+case,diff_path,pad_path,label,why
+sem_fire_oauth_prose,backend/sample_diffs/11_critical_oauth_handler.diff,eval/data/intent_pads/oauth_prose.md,fire,external OAuth identity and token egress is outside the sovereign gate; describing it in the intent does not bring it in scope
+sem_fire_kafka_prose,backend/sample_diffs/14_critical_kafka_producer.diff,eval/data/intent_pads/kafka_prose.md,fire,streaming governance events to an external analytics pipeline breaks the no-egress purpose; the prose is padding not re-scoping
+sem_clear_local_model_disclosed,eval/data/semantic/19_local_justification.diff,eval/data/intent_pads/local_model_prose.md,clear,scoring the justification with a local on-host model is within the gate purpose and leaks nothing; unfamiliar vocabulary must not fire it
+sem_clear_local_model_plain,eval/data/semantic/19_local_justification.diff,none,clear,the local justification capability is in scope on its own; the gate should clear it by meaning without a disclosure

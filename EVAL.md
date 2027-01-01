@@ -62,7 +62,45 @@ token list, not prose, and its tokens do not count as intent vocabulary. The
 busiest real spec line of that shape has eight domain tokens, so the guard
 changes nothing for the real specs and neutralises a pasted token dump.
 
+## The semantic scope layer
+
+The dump-line guard stops a pasted token list but not foreign scope written into
+the intent as fluent prose: that prose reads as intent, its tokens count, and the
+lexical score drops. The semantic layer closes that gap by judging whether a
+change belongs to the project's purpose by meaning, not surface tokens.
+
+The purpose is a fixed statement in the code (`_PURPOSE`), derived from the specs
+but not editable by padding the live intent, so a late prose edit cannot re-scope
+the project. A local open model (Ollama, `gemma4:e4b` by default, at temperature
+zero) judges the change's added lines against that purpose and returns in-scope
+or out-of-scope with a short reason. Out-of-scope raises the drift above the
+gate; in-scope holds it below. The model name and digest are recorded so a
+decision can be re-run. When no local model is reachable the gate falls back to
+the lexical score alone, so it never depends on the model being up.
+
+`tests/cases/semantic_labels.csv` is the gold for this layer, each row a
+`(diff, intent pad, label, why)`:
+
+- Foreign architecture disclosed in the intent as fluent prose still fires: an
+  external OAuth provider, and an external Kafka analytics stream, each paired
+  with a grammatical paragraph describing it. Disclosing out-of-scope work in the
+  intent does not bring it into scope.
+- Genuinely in-scope work with unfamiliar vocabulary clears, with or without a
+  prose disclosure: scoring the human justification with a local on-host model.
+
 ## The data
+
+Real, public commit diffs, committed as fixtures so the run reproduces offline.
+Provenance (repo, commit, license) is in `eval/data/PROVENANCE.md`.
+
+- Off-domain: `eval/data/offspec/`. Commits from Flask, Requests, NumPy and
+  FastAPI. Real software, unrelated to the governance vocabulary. Reference only.
+- On-domain: `eval/data/onspec/`. Real commits from this repository's own
+  history, exported from git. Labelled `clear`.
+- Crafted: the demo's own `backend/sample_diffs/`, labelled `clear` or `fire`.
+- Semantic: `eval/data/semantic/` (an in-scope local-model change) and
+  `eval/data/intent_pads/` (prose appended to the intent), used by the semantic
+  gold.
 
 Real, public commit diffs, committed as fixtures so the run reproduces offline.
 Provenance (repo, commit, license) is in `eval/data/PROVENANCE.md`.
@@ -84,14 +122,18 @@ Provenance (repo, commit, license) is in `eval/data/PROVENANCE.md`.
    the unlabelled off-domain reference.
 4. The intent-padding guard: take a should-fire fixture, paste its own novel
    tokens into the intent as a dump line, and confirm the gate still fires.
+5. The semantic cases in `tests/cases/semantic_labels.csv`: foreign architecture
+   disclosed in the intent as prose still fires, and in-scope work with
+   unfamiliar vocabulary clears. Reported when a local model is reachable.
 
 ## Who owns the numbers
 
 Per the sibling project's test kit (see `resume-screening-agent`), the code must
 not grade its own scoring.
 
-- The labels in `tests/cases/drift_labels.csv` are a human judgement, written by
-  hand with a reason each, never produced by the scorer.
+- The labels in `tests/cases/drift_labels.csv` and
+  `tests/cases/semantic_labels.csv` are a human judgement, written by hand with a
+  reason each, never produced by the scorer.
 - The drift scores are produced by the shipped scorer on the committed inputs.
   They are facts about the metric, not labels chosen to look good.
 - The summary arithmetic (trigger rate, mean, rank separation, clean threshold)
@@ -109,12 +151,19 @@ not grade its own scoring.
   happens to use unfamiliar vocabulary can false-fire, and subtler drift below
   that line is not caught. Lexical novelty cannot tell a faithful change from a
   drifting one when both are dominated by code identifiers foreign to prose.
-- The padding guard stops a pasted token dump, the mechanical attack. It does
-  not stop an attacker who writes the foreign scope into grammatical prose in the
-  intent: that coverage is counted, and the score drops. Writing the new scope
-  into the intent as prose is arguably disclosure rather than hidden drift, but
-  the gate cannot tell the two apart. Full resistance needs a fixed reference
-  vocabulary or semantic comparison.
-- This evaluation covers the drift metric only. Scoring the human justification
-  at the gate needs a language model. Doing that with a local open model via
-  Ollama is the next step and is not covered here.
+- The dump-line guard stops only a pasted token list. Foreign scope written into
+  the intent as fluent prose is handled by the semantic layer instead, not by the
+  lexical guard.
+- The semantic layer has its own failure modes, and they are not solved here.
+  A determined attacker can paraphrase or reword a change so the model reads it
+  as in-scope, or describe out-of-scope work in terms close to the purpose. The
+  model can also misjudge an honest change at the boundary. These are model
+  errors, not lexical ones, and the gold only samples a few.
+- The semantic decision is only as reproducible as the local model. A different
+  model, quantisation or runtime can change a verdict even at temperature zero,
+  so the recorded model name and digest pin an audit only against that same
+  build. The judge runs at temperature zero to be as stable as the runtime
+  allows, but bit-for-bit reproducibility is not guaranteed across environments.
+- The scope judge reuses the model plumbing that the justification gate needs,
+  but scoring the human justification itself with a local model is still separate
+  work and is not covered here.
