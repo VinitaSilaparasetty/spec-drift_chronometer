@@ -1,24 +1,25 @@
 """Run the offline evaluation and write eval/RESULTS.md.
 
-Scores real public commit diffs with the shipped production drift scorer against
-the real intent specs, reports how the metric behaves per group, and reproduces
-the intent-padding failure mode with a before-and-after number. Deterministic,
-offline, no API key: the drift score is lexical, not a model call.
+Scores the fixtures with the shipped production drift scorer against the real
+intent specs, checks each gate decision against the hand labels in
+tests/cases/drift_labels.csv, reports the spread per group, and confirms the
+intent-padding guard holds. Deterministic, offline, no API key: the drift score
+is lexical, not a model call.
 """
 
 from __future__ import annotations
 
+import csv
 import os
 import sys
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_REPO_ROOT / "backend"))
+sys.path.insert(0, str(_REPO_ROOT / "backend"))  # noqa: AIT027  backend is a flat module, not a package
 
-# Imported after the path insert above, so the backend module resolves.
-import main
+import main  # noqa: E402  resolved after the path insert above
 
-from eval.metrics import (
+from eval.metrics import (  # noqa: E402
     clean_threshold_exists,
     fraction_above,
     mean,
@@ -28,6 +29,13 @@ from eval.metrics import (
 DATA_DIR = _REPO_ROOT / "eval" / "data"
 SAMPLE_DIR = _REPO_ROOT / "backend" / "sample_diffs"
 RESULTS_PATH = _REPO_ROOT / "eval" / "RESULTS.md"
+LABELS_PATH = _REPO_ROOT / "tests" / "cases" / "drift_labels.csv"
+_FIXTURE_DIRS = {
+    "onspec": DATA_DIR / "onspec",
+    "offspec": DATA_DIR / "offspec",
+    "crafted": SAMPLE_DIR,
+}
+_PADDING_TARGET = "11_critical_oauth_handler.diff"
 
 
 def _spec_text() -> str:
@@ -35,105 +43,159 @@ def _spec_text() -> str:
     return " ".join(main._load_spec_intent().values())
 
 
-def _load_group(directory: Path) -> list[tuple[str, str]]:
-    """Every .diff in a directory, as (name, text) sorted by name."""
-    return [(path.name, path.read_text(encoding="utf-8", errors="replace"))
-            for path in sorted(directory.glob("*.diff"))]
+def _labels() -> list[dict[str, str]]:
+    """The hand labels, each a dict of case, group, file, label, why."""
+    with LABELS_PATH.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
 
 
-def _score_group(group: list[tuple[str, str]], spec_text: str) -> list[tuple[str, float]]:
-    """Production drift score for each diff in a group."""
-    return [(name, main._score_diff_locally_production(diff, spec_text)) for name, diff in group]
-
-
-def _added_tokens(diff: str) -> set[str]:
-    """The scorer's own tokens for the added lines of a diff."""
-    added = "\n".join(
-        line[1:] for line in diff.splitlines()
+def _added(diff: str) -> str:
+    """The added lines of a diff, without their leading plus signs."""
+    return "\n".join(
+        line[1:]
+        for line in diff.splitlines()
         if line.startswith("+") and not line.startswith("+++")
     )
-    return main._tokenize(added)
 
 
-def _group_block(title: str, scored: list[tuple[str, float]], threshold: float) -> list[str]:
-    """Report lines for one group: its spread, trigger rate, and per-diff scores."""
-    scores = [score for _, score in scored]
-    lines = [
-        f"### {title}",
-        "",
-        f"- Count: {len(scores)}",
-        f"- Drift min / mean / max: {min(scores):.4f} / {mean(scores):.4f} / {max(scores):.4f}",
-        f"- Gate trigger rate at {threshold}: {fraction_above(scores, threshold) * 100:.0f}%",
+def _score(group: str, file: str, spec_text: str) -> float:
+    """Production drift score for one fixture."""
+    diff = (_FIXTURE_DIRS[group] / file).read_text(encoding="utf-8", errors="replace")
+    return main._score_diff_locally_production(diff, spec_text)
+
+
+def _label_block(labels: list[dict[str, str]], spec_text: str, threshold: float) -> list[str]:
+    """Report each labelled fixture's decision and the should-clear/should-fire spread."""
+    clear_scores: list[float] = []
+    fire_scores: list[float] = []
+    lines = ["## Gate decisions against the labelled spec", ""]
+    for want in ("clear", "fire"):
+        lines.append(f"### Should {want}")
+        lines.append("")
+        for row in labels:
+            if row["label"] != want:
+                continue
+            score = _score(row["group"], row["file"], spec_text)
+            (fire_scores if want == "fire" else clear_scores).append(score)
+            decision = "fires" if score > threshold else "clear"
+            match = "ok" if (score > threshold) is (want == "fire") else "MISMATCH"
+            lines.append(f"  - {score:.4f}  {decision:5}  {match:8}  {row['file']}")
+        lines.append("")
+    clear_rate = fraction_above(clear_scores, threshold) * 100
+    fire_rate = fraction_above(fire_scores, threshold) * 100
+    separated = "yes" if clean_threshold_exists(clear_scores, fire_scores) else "no"
+    lines += [
+        f"- Should-clear trigger rate: {clear_rate:.0f}% (target 0%); "
+        f"should-fire trigger rate: {fire_rate:.0f}% (target 100%)",
+        f"- Should-clear top score {max(clear_scores):.4f}; should-fire bottom score "
+        f"{min(fire_scores):.4f}; threshold {threshold}",
+        f"- A single threshold separates the two labelled sets: {separated}",
         "",
     ]
-    for name, score in scored:
+    return lines
+
+
+def _group_block(
+    title: str, names: list[tuple[str, float]], threshold: float, note: str
+) -> list[str]:
+    """Report one group's spread and per-fixture scores for context."""
+    scores = [score for _, score in names]
+    lines = [f"### {title}", "", note, "", f"- Count: {len(scores)}"]
+    if scores:
+        lines.append(
+            f"- Drift min / mean / max: {min(scores):.4f} / {mean(scores):.4f} / {max(scores):.4f}"
+        )
+        lines.append(
+            f"- Gate trigger rate at {threshold}: {fraction_above(scores, threshold) * 100:.0f}%"
+        )
+    lines.append("")
+    for name, score in names:
         lines.append(f"  - {score:.4f}  {'fires' if score > threshold else 'clear'}  {name}")
     lines.append("")
     return lines
 
 
-def _padding_attack(offspec: list[tuple[str, str]], spec_text: str, threshold: float) -> list[str]:
-    """Quantify the intent-padding failure on the highest-scoring off-domain diff."""
-    name, diff = max(offspec, key=lambda item: main._score_diff_locally_production(item[1], spec_text))
-    before = main._score_diff_locally_production(diff, spec_text)
-    padded_spec = spec_text + " " + " ".join(sorted(_added_tokens(diff)))
-    after = main._score_diff_locally_production(diff, padded_spec)
+def _scored_group(group: str, spec_text: str) -> list[tuple[str, float]]:
+    """Every fixture in a group, scored and sorted by name."""
     return [
-        "## Intent-padding failure mode",
+        (
+            path.name,
+            main._score_diff_locally_production(
+                path.read_text(encoding="utf-8", errors="replace"), spec_text
+            ),
+        )
+        for path in sorted(_FIXTURE_DIRS[group].glob("*.diff"))
+    ]
+
+
+def _padding_block(spec_text: str, threshold: float) -> list[str]:
+    """Confirm a pasted token dump no longer silences the gate on a should-fire fixture."""
+    diff = (_FIXTURE_DIRS["crafted"] / _PADDING_TARGET).read_text(encoding="utf-8")
+    before = main._score_diff_locally_production(diff, spec_text)
+    dumped = spec_text + "\n" + " ".join(sorted(main._tokenize(_added(diff))))
+    after = main._score_diff_locally_production(diff, dumped)
+    return [
+        "## Intent-padding guard",
         "",
-        f"Target: {name}, the highest-scoring off-domain diff.",
+        f"Target: {_PADDING_TARGET}, a should-fire fixture.",
         f"- Drift before padding: {before:.4f} ({'fires' if before > threshold else 'clear'})",
-        "- Action: append the diff's own novel tokens to the intent text.",
+        "- Action: paste the change's own novel tokens into the intent as a dump line.",
         f"- Drift after padding: {after:.4f} ({'fires' if after > threshold else 'clear'})",
         f"- Gate silenced by the edit: {'yes' if before > threshold >= after else 'no'}",
+        "",
+        "The guard stops a pasted token dump. Writing the same vocabulary into the",
+        "intent as grammatical prose still lowers the score; see EVAL.md.",
         "",
     ]
 
 
 def main_run() -> int:
-    """Score every group, compute the metrics, write RESULTS.md and print it."""
+    """Score every fixture, check the labels, write RESULTS.md and print it."""
     threshold = main.DRIFT_THRESHOLD
     spec_text = _spec_text()
     if not spec_text.strip():
         sys.stderr.write("intent specs not found; cannot score drift\n")
         return 1
 
-    onspec = _load_group(DATA_DIR / "onspec")
-    offspec = _load_group(DATA_DIR / "offspec")
-    crafted = _load_group(SAMPLE_DIR)
-
-    on_scored = _score_group(onspec, spec_text)
-    off_scored = _score_group(offspec, spec_text)
-    crafted_scored = _score_group(crafted, spec_text)
-    on_scores = [s for _, s in on_scored]
-    off_scores = [s for _, s in off_scored]
+    labels = _labels()
+    off_scored = _scored_group("offspec", spec_text)
 
     lines = [
         "# Evaluation results",
         "",
         "Generated by `python -m eval.run_eval`. Deterministic, offline, no API key.",
-        "See EVAL.md for what each number means and who owns the gold answers.",
+        "See EVAL.md for what each number means and who owns the labels.",
         "",
         f"Threshold (gate fires strictly above): {threshold}",
         "",
-        "## Drift by group",
-        "",
     ]
-    lines += _group_block("On-domain (this repo's own commits)", on_scored, threshold)
-    lines += _group_block("Off-domain (unrelated public projects)", off_scored, threshold)
-    lines += _group_block("Crafted (demo sample diffs)", crafted_scored, threshold)
+    lines += _label_block(labels, spec_text, threshold)
+    lines += ["## Drift by group (context)", ""]
+    lines += _group_block(
+        "On-domain (this repo's own commits)",
+        _scored_group("onspec", spec_text),
+        threshold,
+        "All labelled should-clear.",
+    )
+    lines += _group_block(
+        "Crafted (demo sample diffs)",
+        _scored_group("crafted", spec_text),
+        threshold,
+        "Sovereign, monitoring and resolving are should-clear; critical is should-fire.",
+    )
+    lines += _group_block(
+        "Off-domain (unrelated public projects)",
+        off_scored,
+        threshold,
+        "Unlabelled reference: foreign library code, not used as gold.",
+    )
+    off_scores = [s for _, s in off_scored]
     lines += [
-        "## On-domain versus off-domain",
-        "",
-        (f"- Rank separation (share of cross pairs ranking off-domain higher): "
-         f"{rank_separation(on_scores, off_scores):.2f}"),
-        (f"- A single threshold cleanly separates the two real groups: "
-         f"{'yes' if clean_threshold_exists(on_scores, off_scores) else 'no'}"),
-        (f"- On-domain trigger rate: {fraction_above(on_scores, threshold) * 100:.0f}%; "
-         f"off-domain trigger rate: {fraction_above(off_scores, threshold) * 100:.0f}%"),
+        "- Rank separation, off-domain above on-domain: "
+        f"{rank_separation([s for _, s in _scored_group('onspec', spec_text)], off_scores):.2f}",
         "",
     ]
-    lines += _padding_attack(offspec, spec_text, threshold)
+    lines += _padding_block(spec_text, threshold)
 
     report = "\n".join(lines) + "\n"
     RESULTS_PATH.write_text(report, encoding="utf-8")
