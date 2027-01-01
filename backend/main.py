@@ -26,6 +26,17 @@ _MIN_DOMAIN_TOKEN_LEN = 5  # tokens shorter than this carry no domain signal
 _MIN_DIFF_TOKENS = 4  # below this the diff is too small to score
 _SOVEREIGN_ZONE_MAX = 0.45  # raw-divergence breakpoints used by _map_drift_score
 _MONITORING_ZONE_MAX = 0.72
+# Production scorer calibration. Real code diffs are mostly unfamiliar vocabulary
+# even when they follow the intent, so the gate fires only above a high novelty
+# breakpoint rather than at half. Measured against tests/cases/drift_labels.csv;
+# see EVAL.md for the margin and its limits.
+_DRIFT_FIRE_BREAKPOINT = 0.84  # raw novelty above which the production gate fires
+_SCORE_FLOOR = 0.001  # raw 0 maps here, no novelty
+_SCORE_CEILING = 0.014  # raw 1 maps here, the top of the dashboard range
+# Intent-padding guard thresholds. A spec line this dense with domain tokens and
+# this short on connective words is a pasted token list, not prose intent.
+_DUMP_LINE_MIN_TOKENS = 12  # the busiest real spec line of this shape has eight
+_DUMP_LINE_MAX_FUNCTION_WORDS = 1
 _DEMO_MIN_JUSTIFICATION_LEN = 20  # demo evaluator approves justifications longer than this
 _HTTP_SERVICE_UNAVAILABLE = 503
 
@@ -155,6 +166,37 @@ def _tokenize(text: str) -> set:
     }
 
 
+# Connective English words. Prose intent is full of them; a pasted list of code
+# identifiers has almost none, which is how the dump-line guard tells them apart.
+_FUNCTION_WORD_TEXT = (
+    "the a an and or but to of in on for with that this these those which when "
+    "where is are was be been as by from it its not no than then so if into at "
+    "about must should would can may each every any all we you they their our "
+    "has have per"
+)
+_PROSE_FUNCTION_WORDS = frozenset(_FUNCTION_WORD_TEXT.split())
+
+
+def _function_word_count(line: str) -> int:
+    """How many connective English words appear in the line."""
+    return len(set(re.findall(r"[a-z]+", line.lower())) & _PROSE_FUNCTION_WORDS)
+
+
+def _is_dump_line(line: str) -> bool:
+    """True when a spec line reads as a pasted token list rather than prose intent."""
+    return (
+        len(_tokenize(line)) >= _DUMP_LINE_MIN_TOKENS
+        and _function_word_count(line) <= _DUMP_LINE_MAX_FUNCTION_WORDS
+    )
+
+
+def _spec_vocabulary(spec_text: str) -> set:
+    """Intent vocabulary, ignoring pasted token-list lines so padding cannot lower drift."""
+    # A dumped token list adds no vocabulary here, so it cannot silence the gate.
+    prose = "\n".join(line for line in spec_text.splitlines() if not _is_dump_line(line))
+    return _tokenize(prose)
+
+
 def _map_drift_score(raw: float) -> float:
     """Map a raw token-divergence ratio [0, 1] to the dashboard range [0.001, 0.014].
 
@@ -195,13 +237,10 @@ def _score_diff_locally(diff: str, spec_text: str) -> float:
     return _map_drift_score(raw)
 
 
-def _score_diff_locally_production(diff: str, spec_text: str) -> float:
-    """Production fallback scorer with a linear raw-to-dashboard mapping.
+def _production_raw(diff: str, spec_text: str) -> float | None:
+    """Share of the added lines' domain tokens absent from the intent vocabulary.
 
-    The gate reliably triggers when most diff vocabulary is absent from the spec
-    vault: raw=0 gives 0.001 (no drift), raw of about 0.52 crosses
-    DRIFT_THRESHOLD, raw=1.0 gives 0.014. It does not use _map_drift_score, which
-    is calibrated for the demo sample diffs.
+    None when the diff is too small to score or the intent vocabulary is empty.
     """
     added = "\n".join(
         line[1:]
@@ -210,15 +249,29 @@ def _score_diff_locally_production(diff: str, spec_text: str) -> float:
     )
     diff_tokens = _tokenize(added)
     if len(diff_tokens) < _MIN_DIFF_TOKENS:
-        return 0.0012
-
-    spec_tokens = _tokenize(spec_text)
+        return None
+    spec_tokens = _spec_vocabulary(spec_text)
     if not spec_tokens:
-        return 0.005
+        return None
+    return len(diff_tokens - spec_tokens) / len(diff_tokens)
 
-    unknown = diff_tokens - spec_tokens
-    raw = len(unknown) / len(diff_tokens)
-    return round(0.001 + raw * 0.013, 4)
+
+def _score_diff_locally_production(diff: str, spec_text: str) -> float:
+    """Production drift score: a change's lexical novelty against the intent specs.
+
+    raw 0 (nothing new) maps to _SCORE_FLOOR and raw 1 (all new) to
+    _SCORE_CEILING. The gate fires above DRIFT_THRESHOLD, which the mapping places
+    at _DRIFT_FIRE_BREAKPOINT of novelty, not at half: real diffs are mostly
+    unfamiliar vocabulary even when they follow the intent. See EVAL.md.
+    """
+    raw = _production_raw(diff, spec_text)
+    if raw is None:
+        return 0.0012
+    if raw < _DRIFT_FIRE_BREAKPOINT:
+        below = raw / _DRIFT_FIRE_BREAKPOINT
+        return round(_SCORE_FLOOR + below * (DRIFT_THRESHOLD - _SCORE_FLOOR), 4)
+    above = (raw - _DRIFT_FIRE_BREAKPOINT) / (1.0 - _DRIFT_FIRE_BREAKPOINT)
+    return round(DRIFT_THRESHOLD + above * (_SCORE_CEILING - DRIFT_THRESHOLD), 4)
 
 
 def _score_diff_bedrock(diff: str, specs: dict) -> float | None:
