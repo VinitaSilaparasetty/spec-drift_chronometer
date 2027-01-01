@@ -3,3 +3,14 @@ Copyright 2025-2026 Vinita Silaparasetty
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 Versions of this repository published before November 2026 were licensed under AGPL-3.0.
+
+Third-party test fixtures
+-------------------------
+The evaluation in eval/data/offspec/ contains unmodified excerpts of public
+commit diffs from the following projects, used only as real-world inputs to
+measure the drift metric. Each keeps its own license; see eval/data/PROVENANCE.md
+for the exact commits.
+- Flask (pallets/flask), BSD-3-Clause
+- Requests (psf/requests), Apache-2.0
+- NumPy (numpy/numpy), BSD-3-Clause
+- FastAPI (tiangolo/fastapi), MIT

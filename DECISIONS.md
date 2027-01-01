@@ -67,6 +67,74 @@ Each exception below is intentional, not an oversight:
   These are deliberate invariants: the fingerprint ignores key order and changes
   on any edit.
 
+## Recalibrating the drift metric to a labelled spec (January 2027)
+
+The offline evaluation showed the production scorer fired on essentially every
+real commit at the shipped 0.0075 threshold, and that pasting a change's own
+tokens into the intent silenced the gate. Both are fixed here, in
+`_score_diff_locally_production` only. The demo scorer (`_score_diff_locally`,
+`_map_drift_score`) and its hand-written case table are unchanged, as is
+`DRIFT_THRESHOLD`.
+
+- The specification is `tests/cases/drift_labels.csv`: a hand label, `fire` or
+  `clear`, for every fixture, with a reason each. The should-fire class is the
+  crafted critical diffs, which introduce external architecture that leaves the
+  intent's boundary. Off-domain library commits are left unlabelled: unrelated
+  code fires under almost any rule and is a weak positive, so it is kept only as
+  a reference. `tests/test_drift_labels.py` checks the gate decision against the
+  labels.
+- Recalibration: the raw-to-score mapping is piecewise so the gate fires above
+  `_DRIFT_FIRE_BREAKPOINT` (0.84) of novelty rather than at about half. Real
+  diffs are mostly unfamiliar vocabulary even when they follow the intent, so
+  the old breakpoint fired on everything. The endpoints (raw 0 to 0.001, raw 1
+  to 0.014) are unchanged, so the direct scorer test in test_backend.py still
+  holds.
+- Intent-padding guard: `_spec_vocabulary` drops spec lines that read as a pasted
+  token list (at least `_DUMP_LINE_MIN_TOKENS` domain tokens with at most
+  `_DUMP_LINE_MAX_FUNCTION_WORDS` connective words). The busiest real spec line
+  of that shape has eight domain tokens, so the guard changes nothing for the
+  real specs and neutralises a token dump.
+
+What stays honest, recorded here and in EVAL.md and the README: the margin is
+narrow (should-clear tops out at 0.0074, should-fire starts at 0.0082) and rests
+on a small sample, so it is a calibration, not a guarantee; and the guard stops a
+token dump but not foreign vocabulary written into the intent as prose. A robust
+fix needs a fixed reference vocabulary or semantic scoring, which is the next
+step, together with the local-model justification gate.
+
+## Semantic scope layer (January 2027)
+
+The dump-line guard stopped a pasted token list but not foreign scope written
+into the intent as fluent prose, which still lowered the lexical score. The
+semantic layer closes that gap by judging a change against a fixed purpose
+statement (`_PURPOSE`) rather than the editable intent.
+
+- The judge is a local open model through Ollama (`gemma4:e4b` by default) at
+  temperature zero. It is opt-in (`WARDEN_SCOPE_JUDGE`) and never required: with
+  no model reachable, `_score_diff_production` returns the lexical score. The
+  model name is recorded for audit; the digest used here is
+  `dc35e8d9c606`.
+- Why it is not a blanket gate: measured on the 24 lexical fixtures plus the 4
+  semantic cases, the judge alone got 24 of 28, but it over-fired four ordinary
+  clear cases, including a latency middleware and a retry around the hosted
+  reasoning model. So the judge only adjusts the lexical decision: it clears a
+  lexically novel change it reads as in-scope, and raises a lexically clear
+  change only when the intent is padded beyond a trusted baseline and the judge
+  reads it out-of-scope. Gated that way it matches all 28 labels.
+- Padding detection needs a trusted baseline. The evaluation supplies the
+  committed spec as the baseline, so it measures the resistance; the live gate
+  passes no baseline yet, so the raise stays off there until a signed intent
+  store is wired in. The clearing behaviour is live now.
+- `gemma4:e4b` is a thinking model, so the judge calls it with `think` off and a
+  small token budget; with thinking on, the one-word answer never arrives within
+  a small budget.
+
+Residual limits, also in EVAL.md: the judge can be fooled by paraphrase or
+adversarial rewording, and can misjudge a boundary change; the gold only samples
+a few. The decision is reproducible only against the same model build, even at
+temperature zero. Scoring the human justification itself with a local model is
+still separate work.
+
 ## Left alone on purpose
 
 - `datetime.utcnow()` raises a `DeprecationWarning` on Python 3.12. Moving to

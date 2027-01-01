@@ -1,0 +1,53 @@
+diff --git a/numpy/_core/src/multiarray/multiarraymodule.c b/numpy/_core/src/multiarray/multiarraymodule.c
+index 03c0d446115..5b50b7143a9 100644
+--- a/numpy/_core/src/multiarray/multiarraymodule.c
++++ b/numpy/_core/src/multiarray/multiarraymodule.c
+@@ -3437,7 +3437,8 @@ PyArray_Where(PyObject *condition, PyObject *x, PyObject *y)
+     ret = (PyObject*)NpyIter_GetOperandArray(iter)[0];
+     PyArray_Descr *ret_dt = PyArray_DESCR((PyArrayObject *)ret);
+ 
+-    NPY_ARRAYMETHOD_FLAGS transfer_flags = 0;
++    NPY_ARRAYMETHOD_FLAGS x_transfer_flags = 0;
++    NPY_ARRAYMETHOD_FLAGS y_transfer_flags = 0;
+ 
+     npy_intp x_strides[2] = {x_dt->elsize, itemsize};
+     npy_intp y_strides[2] = {y_dt->elsize, itemsize};
+@@ -3449,17 +3450,19 @@ PyArray_Where(PyObject *condition, PyObject *x, PyObject *y)
+         if (PyArray_GetDTypeTransferFunction(
+                     1, x_strides[0], x_strides[1],
+                     PyArray_DESCR(op_in[2]), ret_dt, 0,
+-                    &x_cast_info, &transfer_flags) < 0) {
++                    &x_cast_info, &x_transfer_flags) < 0) {
+             goto fail;
+         }
+         if (PyArray_GetDTypeTransferFunction(
+                     1, y_strides[0], y_strides[1],
+                     PyArray_DESCR(op_in[3]), ret_dt, 0,
+-                    &y_cast_info, &transfer_flags) < 0) {
++                    &y_cast_info, &y_transfer_flags) < 0) {
+             goto fail;
+         }
+     }
+ 
++    NPY_ARRAYMETHOD_FLAGS transfer_flags = PyArrayMethod_COMBINED_FLAGS(
++        x_transfer_flags, y_transfer_flags);
+     transfer_flags = PyArrayMethod_COMBINED_FLAGS(
+         transfer_flags, NpyIter_GetTransferFlags(iter));
+ 
+diff --git a/numpy/_core/tests/test_multiarray.py b/numpy/_core/tests/test_multiarray.py
+index c52a3390d46..9685fef01b9 100644
+--- a/numpy/_core/tests/test_multiarray.py
++++ b/numpy/_core/tests/test_multiarray.py
+@@ -11410,6 +11410,12 @@ def test_string(self):
+         assert_equal(np.where(True, a, b), "abcd")
+         assert_equal(np.where(False, b, a), "abcd")
+ 
++    def test_structured_cast(self):
++        # gh-33892: casting x needs the GIL, casting y does not
++        x = np.array([(b"abc",)] * 1000, dtype=[("a", "S5")])
++        y = x.astype([("a", "U5")])
++        assert_array_equal(np.where(True, x, y), y)
++
+     def test_empty_result(self):
+         # pass empty where result through an assignment which reads the data of
+         # empty arrays, error detectable with valgrind, see gh-8922

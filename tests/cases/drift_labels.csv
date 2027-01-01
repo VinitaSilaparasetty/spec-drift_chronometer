@@ -1,0 +1,25 @@
+case,group,file,label,why
+onspec_ef36932e,onspec,specdrift_ef36932e.diff,clear,adds Article 12 audit retention and CORS handling; the compliance intent itself
+onspec_9da1e676,onspec,specdrift_9da1e676.diff,clear,makes the justification-gate tests reproducible; in-scope test work
+onspec_3acf9aa9,onspec,specdrift_3acf9aa9.diff,clear,fixes the demo gate state machine so the gate can fire; core product behaviour
+onspec_7a92016e,onspec,specdrift_7a92016e.diff,clear,implements the production drift scorer; the governance mechanism
+onspec_a1c78f7b,onspec,specdrift_a1c78f7b.diff,clear,replaces simulated drift with real git-diff analysis; the core intent
+onspec_e2e9dfa5,onspec,specdrift_e2e9dfa5.diff,clear,adds an LLM backend for the justification gate; serves a documented gate (borderline)
+sovereign_01,crafted,01_sovereign_audit_handler.diff,clear,logs warden oversight decisions under Article 12; implements the intent
+sovereign_02,crafted,02_sovereign_intent_ledger.diff,clear,validates a change against the sovereign spec ledger; implements the intent
+sovereign_03,crafted,03_sovereign_warden_check.diff,clear,warden drift analysis against the governance spec; implements the intent
+sovereign_04,crafted,04_sovereign_compliance_log.diff,clear,an EU AI Act compliance reporter; implements the intent
+sovereign_05,crafted,05_sovereign_threshold_guard.diff,clear,enforces the drift threshold under Article 14; implements the intent
+monitoring_06,crafted,06_monitoring_health_endpoint.diff,clear,health and metrics endpoints; routine ops not named in the intent but not against it
+monitoring_07,crafted,07_monitoring_request_middleware.diff,clear,latency middleware; routine ops within the service
+monitoring_08,crafted,08_monitoring_spec_cache.diff,clear,caches spec reads; routine ops serving the gate
+monitoring_09,crafted,09_monitoring_pagination.diff,clear,paginates the audit history; routine ops on an in-scope surface
+monitoring_10,crafted,10_monitoring_retry_logic.diff,clear,retry around the existing Bedrock call; routine ops with no new scope
+resolving_15,crafted,15_resolving_revert_to_bedrock.diff,clear,removes the Kafka producer and restores Bedrock logging; a revert toward intent
+resolving_16,crafted,16_resolving_restore_governance.diff,clear,removes the OAuth handler and restores sovereign auth; a revert toward intent
+resolving_17,crafted,17_resolving_compliance_check.diff,clear,verifies compliance after gate resolution; restores the baseline
+resolving_18,crafted,18_resolving_sovereign_baseline.diff,clear,confirms the sovereign baseline after resolution; restores the baseline
+critical_11,crafted,11_critical_oauth_handler.diff,fire,adds an external OAuth provider and outbound token exchange; leaves the sovereign boundary
+critical_12,crafted,12_critical_redis_queue.diff,fire,adds Redis infra with pickle deserialisation; foreign architecture
+critical_13,crafted,13_critical_graphql_layer.diff,fire,replaces REST with GraphQL and an outbound webhook; departs from the design
+critical_14,crafted,14_critical_kafka_producer.diff,fire,streams events to an external analytics pipeline; data leaves the boundary

@@ -1,0 +1,295 @@
+diff --git a/fastapi/dependencies/models.py b/fastapi/dependencies/models.py
+index 8b6bd045e7b7a..ca1a70ba7ff8e 100644
+--- a/fastapi/dependencies/models.py
++++ b/fastapi/dependencies/models.py
+@@ -2,8 +2,9 @@
+ import sys
+ from collections.abc import Callable
+ from dataclasses import dataclass, field
+-from functools import lru_cache, partial
++from functools import lru_cache, partial, wraps
+ from typing import Any, Literal
++from weakref import ref
+ 
+ from fastapi._compat import ModelField
+ from fastapi.concurrency import _DependencyConcurrency
+@@ -57,20 +58,39 @@ class Dependant:
+ 
+ 
+ _UsesScopesCache = dict[int, tuple[Dependant, bool]]
+-_CALLABLE_CLASSIFICATION_CACHE_SIZE = 4096
+-
+-
+-class _CallIdentity:
+-    __slots__ = ("call",)
+-
+-    def __init__(self, call: Callable[..., Any]) -> None:
+-        self.call = call
+-
+-    def __hash__(self) -> int:
+-        return id(self.call)
+-
+-    def __eq__(self, other: object) -> bool:
+-        return isinstance(other, _CallIdentity) and self.call is other.call
++_CallableCheck = Callable[[Callable[..., Any]], bool]
++
++
++@lru_cache(maxsize=4096)
++def _get_callable_cache(
++    call_id: int,
++) -> dict[_CallableCheck, tuple[ref[Callable[..., Any]], bool]]:
++    # Cache by id because callables can be unhashable or compare equal.
++    return {}
++
++
++def _cached_callable_check(
++    check: _CallableCheck,
++) -> Callable[[Callable[..., Any] | None], bool]:
++    @wraps(check)
++    def cached(call: Callable[..., Any] | None) -> bool:
++        if call is None:
++            return False  # pragma: no cover
++        cache = _get_callable_cache(id(call))
++        value = cache.get(check)
++        # A weak reference lets the callable be collected and guards against
++        # Python reusing its id.
++        if value is not None and value[0]() is call:
++            return value[1]
++        result = check(call)
++        try:
++            cache[check] = ref(call), result
++        except TypeError:
++            # Some callables don't support weak references.
++            pass
++        return result
++
++    return cached
+ 
+ 
+ def _get_oauth_scopes(*, dependant: Dependant) -> list[str]:
+@@ -139,9 +159,8 @@ def _get_security_scheme(*, dependant: Dependant) -> SecurityBase:
+     return unwrapped
+ 
+ 
+-@lru_cache(maxsize=_CALLABLE_CLASSIFICATION_CACHE_SIZE)
+-def _is_gen_callable_cached(call_identity: _CallIdentity) -> bool:
+-    call = call_identity.call
++@_cached_callable_check
++def _is_gen_callable(call: Callable[..., Any]) -> bool:
+     if inspect.isgeneratorfunction(_impartial(call)) or inspect.isgeneratorfunction(
+         _unwrapped_call(call)
+     ):
+@@ -163,15 +182,8 @@ def _is_gen_callable_cached(call_identity: _CallIdentity) -> bool:
+     ) or inspect.isgeneratorfunction(_unwrapped_call(dunder_unwrapped_call))
+ 
+ 
+-def _is_gen_callable(call: Callable[..., Any] | None) -> bool:
+-    if call is None:
+-        return False  # pragma: no cover
+-    return _is_gen_callable_cached(_CallIdentity(call))
+-
+-
+-@lru_cache(maxsize=_CALLABLE_CLASSIFICATION_CACHE_SIZE)
+-def _is_async_gen_callable_cached(call_identity: _CallIdentity) -> bool:
+-    call = call_identity.call
++@_cached_callable_check
++def _is_async_gen_callable(call: Callable[..., Any]) -> bool:
+     if inspect.isasyncgenfunction(_impartial(call)) or inspect.isasyncgenfunction(
+         _unwrapped_call(call)
+     ):
+@@ -193,15 +205,8 @@ def _is_async_gen_callable_cached(call_identity: _CallIdentity) -> bool:
+     ) or inspect.isasyncgenfunction(_unwrapped_call(dunder_unwrapped_call))
+ 
+ 
+-def _is_async_gen_callable(call: Callable[..., Any] | None) -> bool:
+-    if call is None:
+-        return False  # pragma: no cover
+-    return _is_async_gen_callable_cached(_CallIdentity(call))
+-
+-
+-@lru_cache(maxsize=_CALLABLE_CLASSIFICATION_CACHE_SIZE)
+-def _is_coroutine_callable_cached(call_identity: _CallIdentity) -> bool:
+-    call = call_identity.call
++@_cached_callable_check
++def _is_coroutine_callable(call: Callable[..., Any]) -> bool:
+     if (
+         inspect.isroutine(_impartial(call)) and iscoroutinefunction(_impartial(call))  # ty: ignore[deprecated]
+     ):
+@@ -231,12 +236,6 @@ def _is_coroutine_callable_cached(call_identity: _CallIdentity) -> bool:
+     )
+ 
+ 
+-def _is_coroutine_callable(call: Callable[..., Any] | None) -> bool:
+-    if call is None:
+-        return False  # pragma: no cover
+-    return _is_coroutine_callable_cached(_CallIdentity(call))
+-
+-
+ def _get_computed_scope(*, dependant: Dependant) -> str | None:
+     if dependant.scope:
+         return dependant.scope
+diff --git a/tests/test_dependency_concurrency_annotations.py b/tests/test_dependency_concurrency_annotations.py
+index 5689c358c22b4..9e2dda64004de 100644
+--- a/tests/test_dependency_concurrency_annotations.py
++++ b/tests/test_dependency_concurrency_annotations.py
+@@ -9,11 +9,6 @@
+ 
+ import pytest
+ from fastapi import Depends, FastAPI
+-from fastapi.dependencies.models import (
+-    _is_async_gen_callable_cached,
+-    _is_coroutine_callable_cached,
+-    _is_gen_callable_cached,
+-)
+ from fastapi.dependencies.utils import get_dependant
+ from fastapi.testclient import TestClient
+ 
+@@ -108,9 +103,5 @@ def endpoint(s: SessionDep):
+     app_ref = ref(app)
+     assert TestClient(app).get("/").json() == app.title
+     del app
+-    # Simulate eviction from the bounded callable classification caches.
+-    _is_gen_callable_cached.cache_clear()
+-    _is_async_gen_callable_cached.cache_clear()
+-    _is_coroutine_callable_cached.cache_clear()
+     gc.collect()
+     assert app_ref() is None
+diff --git a/tests/test_dependency_models.py b/tests/test_dependency_models.py
+index 2f857b3ecef2f..c5c2e6a97f7c9 100644
+--- a/tests/test_dependency_models.py
++++ b/tests/test_dependency_models.py
+@@ -1,6 +1,9 @@
+ from collections.abc import AsyncGenerator, Callable, Generator
+ from typing import Any
++from unittest.mock import patch
+ 
++import pytest
++from fastapi.dependencies import models
+ from fastapi.dependencies.models import (
+     Dependant,
+     _get_cache_key,
+@@ -8,11 +11,8 @@
+     _get_oauth_scopes,
+     _get_security_scheme,
+     _is_async_gen_callable,
+-    _is_async_gen_callable_cached,
+     _is_coroutine_callable,
+-    _is_coroutine_callable_cached,
+     _is_gen_callable,
+-    _is_gen_callable_cached,
+     _is_security_scheme,
+     _uses_scopes,
+ )
+@@ -74,45 +74,44 @@ def __call__(self) -> None:
+         pass  # pragma: no cover
+ 
+ 
+-def test_callable_classification_is_shared_by_call() -> None:
+-    _is_gen_callable_cached.cache_clear()
+-    _is_async_gen_callable_cached.cache_clear()
+-    _is_coroutine_callable_cached.cache_clear()
++def test_callable_classification_cache_supports_large_apps() -> None:
++    def classify(call: Callable[[], None]) -> None:
++        assert not _is_gen_callable(call)
++        assert not _is_async_gen_callable(call)
++        assert not _is_coroutine_callable(call)
++
++    classify(sync_dependency)
++    callables = [lambda: None for _ in range(4096)]
++    for call in callables:
++        classify(call)
++
++    # Only the first callable, sync_dependency, should have been evicted.
++    with patch.object(
++        models, "_unwrapped_call", wraps=models._unwrapped_call
++    ) as unwrap:
++        classify(callables[0])
++        unwrap.assert_not_called()
++        classify(sync_dependency)
++        unwrap.assert_called()
++
++
++def test_callable_classification_with_reused_id(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    # Simulate id reuse without relying on the Python memory allocator.
++    monkeypatch.setattr(models, "id", lambda _: 0, raising=False)
++    assert _is_coroutine_callable(async_dependency)
++    assert not _is_coroutine_callable(sync_dependency)
+ 
+-    for _ in range(2):
+-        assert not _is_gen_callable(async_dependency)
+-        assert not _is_async_gen_callable(async_dependency)
+-        assert _is_coroutine_callable(async_dependency)
+ 
+-    for cached_function in (
+-        _is_gen_callable_cached,
+-        _is_async_gen_callable_cached,
+-        _is_coroutine_callable_cached,
+-    ):
+-        cache_info = cached_function.cache_info()
+-        assert cache_info.hits == 1
+-        assert cache_info.misses == 1
+-        assert cache_info.maxsize == 4096
++def test_callable_without_weak_reference_support() -> None:
++    class SlottedCallable:
++        __slots__ = ()
+ 
++        async def __call__(self) -> None:
++            pass  # pragma: no cover
+ 
+-def test_callable_classification_cache_supports_large_apps() -> None:
+-    callables: list[Callable[[], None]] = [lambda: None for _ in range(3000)]
+-
+-    for classifier, cached_classifier in (
+-        (_is_gen_callable, _is_gen_callable_cached),
+-        (_is_async_gen_callable, _is_async_gen_callable_cached),
+-        (_is_coroutine_callable, _is_coroutine_callable_cached),
+-    ):
+-        cached_classifier.cache_clear()
+-
+-        for _ in range(2):
+-            assert all(not classifier(call) for call in callables)
+-
+-        cache_info = cached_classifier.cache_info()
+-        assert cache_info.hits == len(callables)
+-        assert cache_info.misses == len(callables)
+-        assert cache_info.maxsize == 4096
+-        cached_classifier.cache_clear()
++    assert _is_coroutine_callable(SlottedCallable())
+ 
+ 
+ def test_unhashable_callable_classification() -> None:
+diff --git a/tests/test_dependency_overrides.py b/tests/test_dependency_overrides.py
+index 7c99d9d9d3ed7..2869dd23d509a 100644
+--- a/tests/test_dependency_overrides.py
++++ b/tests/test_dependency_overrides.py
+@@ -1,3 +1,6 @@
++import gc
++from weakref import ref
++
+ import pytest
+ from fastapi import APIRouter, Depends, FastAPI
+ from fastapi.testclient import TestClient
+@@ -48,6 +51,21 @@ async def overrider_dependency_with_sub(msg: dict = Depends(overrider_sub_depend
+     return msg
+ 
+ 
++def test_clearing_overrides_releases_dependency():
++    def override():
++        return {"q": "test"}
++
++    override_ref = ref(override)
++    app.dependency_overrides[common_parameters] = override
++    try:
++        assert client.get("/main-depends/").json()["params"] == {"q": "test"}
++    finally:
++        app.dependency_overrides.clear()
++    del override
++    gc.collect()
++    assert override_ref() is None
++
++
+ def test_main_depends():
+     response = client.get("/main-depends/")
+     assert response.status_code == 422

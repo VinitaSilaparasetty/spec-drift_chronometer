@@ -1,0 +1,5 @@
+case,lower,higher,expected,why
+separated,0.010|0.011,0.012|0.013,true,the lower group stays below the higher so a threshold separates them
+overlap,0.010|0.013,0.011|0.014,false,the groups overlap so no single threshold separates them
+touching,0.010,0.010,false,equal bounds do not separate strictly
+empty,,0.012,false,an empty group cannot be separated

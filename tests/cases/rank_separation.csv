@@ -1,0 +1,6 @@
+case,lower,higher,expected,why
+perfect,0.010|0.011,0.012|0.013,1.0,every higher-group value outranks every lower one
+none,0.020|0.030,0.010|0.011,0.0,no higher-group value outranks any lower one
+overlap,0.010|0.012,0.011|0.013,0.75,three of four cross pairs are concordant
+tie,0.010,0.010,0.5,equal values count as half
+empty_group,,0.012,0.0,an empty group gives zero rather than an error

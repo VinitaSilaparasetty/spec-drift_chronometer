@@ -167,6 +167,66 @@ The [`test_research/`](test_research/) folder contains the empirical test suite 
 
 All results were generated with `WARDEN_LLM=mistral` (model `mistral-small-2506`, temperature 0). See [`test_research/README.md`](test_research/README.md) for the full reproduction procedure.
 
+## Evaluation on real commits
+
+The dashboard numbers come from hand-crafted sample diffs. To see how the drift
+metric behaves on code it did not write, [`eval/`](eval/) scores real, public
+commit diffs with the shipped production scorer against the real intent specs and
+checks each gate decision against a hand-labelled spec. It is deterministic and
+offline, needs no API key, and reproduces with `python -m eval.run_eval`. The
+protocol and the labels are in [EVAL.md](EVAL.md); the latest run is in
+[`eval/RESULTS.md`](eval/RESULTS.md).
+
+[tests/cases/drift_labels.csv](tests/cases/drift_labels.csv) labels every fixture
+`fire` or `clear` by hand. The gate is calibrated to that judgement: a change
+fires only when more than about five sixths of its vocabulary is foreign to the
+intent. On the labelled set every should-clear commit stays clear (0% fire) and
+every should-fire commit fires (100%), and a single threshold separates the two.
+
+Two things stay honest in the numbers:
+
+- The margin is narrow. The should-clear set tops out at 0.0074 and the
+  should-fire set starts at 0.0082, on either side of the 0.0075 threshold. The
+  closest clear case is one of this project's own commits that adds an external
+  LLM backend. The calibration fits this small labelled sample; it is not a
+  guarantee on commits at large, and a faithful change that happens to use
+  unfamiliar vocabulary can still false-fire. Lexical novelty cannot tell a
+  faithful change from a drifting one once both are dominated by code
+  identifiers; lexical novelty alone cannot, which is why the semantic layer
+  below exists.
+- The intent-padding guard stops a pasted token dump: a should-fire diff stays at
+  0.0109 before and after. Foreign scope written into the intent as fluent prose
+  is handled by the semantic layer instead.
+
+## Semantic scope layer
+
+Padding the intent with a grammatical paragraph describing foreign architecture
+used to lower the lexical score and silence the gate. The semantic layer closes
+that gap by judging a change against a fixed statement of the project's purpose,
+not the editable intent, with a local open model (Ollama, `gemma4:e4b`) at
+temperature zero. It is opt-in and falls back to the lexical score when no model
+is reachable, so the gate never depends on the model being up. The protocol and
+the labels are in [EVAL.md](EVAL.md); the hand labels are in
+[tests/cases/semantic_labels.csv](tests/cases/semantic_labels.csv).
+
+On the semantic cases, an external OAuth provider and an external analytics
+stream still fire even when a fluent paragraph describing each is pasted into the
+intent, while scoring the justification with a local on-host model clears whether
+or not it is disclosed. What stays honest here too:
+
+- The judge is not a blanket gate. On its own it over-fired some ordinary
+  internal code, so it only clears a lexically novel change it reads as in-scope,
+  and raises a lexically clear change only when the intent is padded beyond a
+  trusted baseline. The evaluation supplies that baseline; the live gate gains
+  the clearing behaviour now and full padding resistance once a signed intent
+  baseline is wired in.
+- It can be fooled by paraphrase or adversarial rewording, and a verdict is
+  reproducible only against the same local model build, even at temperature zero.
+
+Unrelated library code (Flask, Requests, NumPy, FastAPI) is kept as an unlabelled
+reference, not as gold: it is foreign to the intent by construction and models
+distant code rather than an agent drifting while working on this repository.
+
 ## Contributing
 
 Issues, ideas and pull requests are welcome, especially:

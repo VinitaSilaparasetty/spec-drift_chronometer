@@ -22,6 +22,11 @@ def as_list(cell: str) -> list[str]:
     return [part for part in cell.split("|") if part]
 
 
+def as_floats(cell: str) -> list[float]:
+    """Split a 'a|b|c' cell into floats; an empty cell is an empty list."""
+    return [float(part) for part in cell.split("|") if part]
+
+
 def case_ids(rows: list[dict[str, str]]) -> list[str]:
     """Use the 'case' column so a failure names the case."""
     return [row["case"] for row in rows]

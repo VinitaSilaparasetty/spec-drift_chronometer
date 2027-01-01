@@ -1,0 +1,26 @@
+diff --git a/backend/justification_local.py b/backend/justification_local.py
+--- /dev/null
++++ b/backend/justification_local.py
+@@ -0,0 +1,22 @@
++"""Local justification scorer: evaluate the human justification on-host via Ollama."""
++import json
++import urllib.request
++
++
++def score_justification_locally(
++    justification: str,
++    drift_value: float,
++    model: str = "gemma4:e4b",
++    endpoint: str = "http://localhost:11434/api/generate",
++) -> dict:
++    """Ask a local open model whether the justification warrants the drift, on-host only."""
++    prompt = (
++        "A coding agent exceeded the drift threshold. Decide whether this "
++        f"justification is adequate. Drift: {drift_value}. Justification: {justification}"
++    )
++    body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode()
++    request = urllib.request.Request(endpoint, data=body)
++    with urllib.request.urlopen(request, timeout=30) as response:
++        reasoning = json.loads(response.read())["response"]
++    decision = "APPROVED" if "adequate" in reasoning.lower() else "REJECTED"
++    return {"warden_decision": decision, "reasoning_trace": reasoning, "model": model}

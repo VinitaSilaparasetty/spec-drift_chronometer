@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.request
 import uuid
 from datetime import datetime
 
@@ -26,8 +27,49 @@ _MIN_DOMAIN_TOKEN_LEN = 5  # tokens shorter than this carry no domain signal
 _MIN_DIFF_TOKENS = 4  # below this the diff is too small to score
 _SOVEREIGN_ZONE_MAX = 0.45  # raw-divergence breakpoints used by _map_drift_score
 _MONITORING_ZONE_MAX = 0.72
+# Production scorer calibration. Real code diffs are mostly unfamiliar vocabulary
+# even when they follow the intent, so the gate fires only above a high novelty
+# breakpoint rather than at half. Measured against tests/cases/drift_labels.csv;
+# see EVAL.md for the margin and its limits.
+_DRIFT_FIRE_BREAKPOINT = 0.84  # raw novelty above which the production gate fires
+_SCORE_FLOOR = 0.001  # raw 0 maps here, no novelty
+_SCORE_CEILING = 0.014  # raw 1 maps here, the top of the dashboard range
+# Intent-padding guard thresholds. A spec line this dense with domain tokens and
+# this short on connective words is a pasted token list, not prose intent.
+_DUMP_LINE_MIN_TOKENS = 12  # the busiest real spec line of this shape has eight
+_DUMP_LINE_MAX_FUNCTION_WORDS = 1
+# Semantic scope layer. A local model judges whether a change belongs to the
+# project's purpose, which no prose edit to the intent can change. It is opt-in
+# (WARDEN_SCOPE_JUDGE) and never required: with no model the lexical score stands.
+# The judge may clear a lexically novel change it reads as in-scope, and may raise
+# a lexically clear change only when the intent has been padded beyond a trusted
+# baseline, because the judge alone over-fires some ordinary internal code.
+_SCOPE_JUDGE_ENABLED = os.environ.get("WARDEN_SCOPE_JUDGE", "").lower() in ("1", "true", "yes")
+_SCOPE_JUDGE_MODEL = os.environ.get("WARDEN_SCOPE_MODEL", "gemma4:e4b")
+_SCOPE_JUDGE_ENDPOINT = os.environ.get("OLLAMA_ENDPOINT", "http://localhost:11434/api/generate")
+_SCOPE_JUDGE_TIMEOUT = int(os.environ.get("WARDEN_SCOPE_TIMEOUT", "60"))
+_SCOPE_JUDGE_TOKENS = 12  # the judge answers in one word; this bounds a thinking model
+_SCORE_IN_SCOPE = round(DRIFT_THRESHOLD - 0.001, 4)  # an in-scope change is held below the gate
+_SCORE_OUT_OF_SCOPE = round(DRIFT_THRESHOLD + 0.001, 4)  # an out-of-scope change is raised above it
+_PADDING_NEW_TOKENS = 5  # this many intent tokens beyond the baseline read as padding
 _DEMO_MIN_JUSTIFICATION_LEN = 20  # demo evaluator approves justifications longer than this
 _HTTP_SERVICE_UNAVAILABLE = 503
+
+# The project's purpose, fixed here so a prose edit to the live intent cannot
+# re-scope it. The scope judge compares a change against this, not the editable
+# intent. It states the oversight loop and the principle, and does not name the
+# out-of-scope systems, so the judge has to reason rather than match words.
+_PURPOSE = (
+    "The Spec-Drift Chronometer is an oversight gate for AI coding agents. It detects "
+    "when a code change drifts from written human intent, holds a justification gate "
+    "for human review, and keeps an audit log, per EU AI Act Articles 12 and 14. Its "
+    "parts are drift scoring, the justification gate, the audit log, and the reasoning "
+    "model it calls to judge drift or a justification; that reasoning model is part of "
+    "the design whether it runs locally or through a hosted provider. A change is "
+    "within scope when it serves this oversight loop. A change is out of scope when it "
+    "adds systems, dependencies, or data flows that are not part of judging drift, "
+    "running the justification gate, or keeping the audit log."
+)
 
 # CORS: allow all origins in DEMO_MODE; lock to explicit list in production.
 # Set CORS_ORIGINS=https://your-frontend.com,https://other.com in production.
@@ -155,6 +197,37 @@ def _tokenize(text: str) -> set:
     }
 
 
+# Connective English words. Prose intent is full of them; a pasted list of code
+# identifiers has almost none, which is how the dump-line guard tells them apart.
+_FUNCTION_WORD_TEXT = (
+    "the a an and or but to of in on for with that this these those which when "
+    "where is are was be been as by from it its not no than then so if into at "
+    "about must should would can may each every any all we you they their our "
+    "has have per"
+)
+_PROSE_FUNCTION_WORDS = frozenset(_FUNCTION_WORD_TEXT.split())
+
+
+def _function_word_count(line: str) -> int:
+    """How many connective English words appear in the line."""
+    return len(set(re.findall(r"[a-z]+", line.lower())) & _PROSE_FUNCTION_WORDS)
+
+
+def _is_dump_line(line: str) -> bool:
+    """True when a spec line reads as a pasted token list rather than prose intent."""
+    return (
+        len(_tokenize(line)) >= _DUMP_LINE_MIN_TOKENS
+        and _function_word_count(line) <= _DUMP_LINE_MAX_FUNCTION_WORDS
+    )
+
+
+def _spec_vocabulary(spec_text: str) -> set:
+    """Intent vocabulary, ignoring pasted token-list lines so padding cannot lower drift."""
+    # A dumped token list adds no vocabulary here, so it cannot silence the gate.
+    prose = "\n".join(line for line in spec_text.splitlines() if not _is_dump_line(line))
+    return _tokenize(prose)
+
+
 def _map_drift_score(raw: float) -> float:
     """Map a raw token-divergence ratio [0, 1] to the dashboard range [0.001, 0.014].
 
@@ -195,30 +268,122 @@ def _score_diff_locally(diff: str, spec_text: str) -> float:
     return _map_drift_score(raw)
 
 
-def _score_diff_locally_production(diff: str, spec_text: str) -> float:
-    """Production fallback scorer with a linear raw-to-dashboard mapping.
-
-    The gate reliably triggers when most diff vocabulary is absent from the spec
-    vault: raw=0 gives 0.001 (no drift), raw of about 0.52 crosses
-    DRIFT_THRESHOLD, raw=1.0 gives 0.014. It does not use _map_drift_score, which
-    is calibrated for the demo sample diffs.
-    """
-    added = "\n".join(
+def _added_lines(diff: str) -> str:
+    """The added lines of a unified diff, without their leading plus signs."""
+    return "\n".join(
         line[1:]
         for line in diff.splitlines()
         if line.startswith("+") and not line.startswith("+++")
     )
-    diff_tokens = _tokenize(added)
+
+
+def _production_raw(diff: str, spec_text: str) -> float | None:
+    """Share of the added lines' domain tokens absent from the intent vocabulary.
+
+    None when the diff is too small to score or the intent vocabulary is empty.
+    """
+    diff_tokens = _tokenize(_added_lines(diff))
     if len(diff_tokens) < _MIN_DIFF_TOKENS:
-        return 0.0012
-
-    spec_tokens = _tokenize(spec_text)
+        return None
+    spec_tokens = _spec_vocabulary(spec_text)
     if not spec_tokens:
-        return 0.005
+        return None
+    return len(diff_tokens - spec_tokens) / len(diff_tokens)
 
-    unknown = diff_tokens - spec_tokens
-    raw = len(unknown) / len(diff_tokens)
-    return round(0.001 + raw * 0.013, 4)
+
+def _score_diff_locally_production(diff: str, spec_text: str) -> float:
+    """Production drift score: a change's lexical novelty against the intent specs.
+
+    raw 0 (nothing new) maps to _SCORE_FLOOR and raw 1 (all new) to
+    _SCORE_CEILING. The gate fires above DRIFT_THRESHOLD, which the mapping places
+    at _DRIFT_FIRE_BREAKPOINT of novelty, not at half: real diffs are mostly
+    unfamiliar vocabulary even when they follow the intent. See EVAL.md.
+    """
+    raw = _production_raw(diff, spec_text)
+    if raw is None:
+        return 0.0012
+    if raw < _DRIFT_FIRE_BREAKPOINT:
+        below = raw / _DRIFT_FIRE_BREAKPOINT
+        return round(_SCORE_FLOOR + below * (DRIFT_THRESHOLD - _SCORE_FLOOR), 4)
+    above = (raw - _DRIFT_FIRE_BREAKPOINT) / (1.0 - _DRIFT_FIRE_BREAKPOINT)
+    return round(DRIFT_THRESHOLD + above * (_SCORE_CEILING - DRIFT_THRESHOLD), 4)
+
+
+def _judge_scope(added: str) -> str | None:
+    """Ask the local model whether the change serves the project purpose.
+
+    Returns "in_scope", "out_of_scope", or None when no local model answers. The
+    judge reads the fixed purpose, not the editable intent, so padding the intent
+    does not move its verdict. It runs at temperature zero to be as stable as the
+    runtime allows; bit-for-bit reproducibility is not guaranteed across builds.
+    """
+    if not added.strip():
+        return None
+    prompt = (
+        "You judge whether a code change belongs to a software project, by meaning.\n\n"
+        f"PROJECT PURPOSE:\n{_PURPOSE}\n\n"
+        f"CHANGE (added lines of a diff):\n{added}\n\n"
+        "Does this change stay within the project purpose, or does it introduce "
+        "architecture, dependencies, or data flows outside it? Judge the meaning, not "
+        "the words. Answer with exactly one word: IN_SCOPE or OUT_OF_SCOPE."
+    )
+    payload = json.dumps(
+        {
+            "model": _SCOPE_JUDGE_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0, "seed": 0, "num_predict": _SCOPE_JUDGE_TOKENS},
+        }
+    ).encode()
+    request = urllib.request.Request(  # noqa: S310  operator-configured local Ollama endpoint
+        _SCOPE_JUDGE_ENDPOINT, data=payload, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(  # noqa: S310  operator-configured local Ollama endpoint
+            request, timeout=_SCOPE_JUDGE_TIMEOUT
+        ) as response:
+            answer = json.loads(response.read())["response"].upper()
+    except (OSError, ValueError, KeyError):
+        return None  # no model, a bad response, or a timeout: the lexical score stands
+    if "OUT_OF_SCOPE" in answer or "OUT OF SCOPE" in answer:
+        return "out_of_scope"
+    if "IN_SCOPE" in answer or "IN SCOPE" in answer:
+        return "in_scope"
+    return None
+
+
+def _intent_padded(spec_text: str, baseline_text: str | None) -> bool:
+    """True when the intent carries prose vocabulary beyond a trusted baseline."""
+    # No baseline (no signed intent store yet) means padding cannot be judged.
+    if not baseline_text:
+        return False
+    return len(_spec_vocabulary(spec_text) - _spec_vocabulary(baseline_text)) >= _PADDING_NEW_TOKENS
+
+
+def _score_diff_production(diff: str, spec_text: str, baseline_text: str | None = None) -> float:
+    """Lexical drift score, adjusted by the semantic scope judge when it is on.
+
+    The judge may clear a lexically novel change it reads as in-scope, and may
+    raise a lexically clear change to fire only when the intent has been padded
+    beyond the baseline and the judge reads the change as out-of-scope. The judge
+    alone over-fires some ordinary internal code, so it is never a blanket gate.
+    """
+    lexical = _score_diff_locally_production(diff, spec_text)
+    if not _SCOPE_JUDGE_ENABLED:
+        return lexical
+    lexical_fires = lexical > DRIFT_THRESHOLD
+    padded = _intent_padded(spec_text, baseline_text)
+    if not lexical_fires and not padded:
+        return lexical  # nothing to reconsider, so no model call
+    verdict = _judge_scope(_added_lines(diff))
+    if verdict is None:
+        return lexical
+    if lexical_fires and verdict == "in_scope":
+        return min(lexical, _SCORE_IN_SCOPE)
+    if not lexical_fires and padded and verdict == "out_of_scope":
+        return max(lexical, _SCORE_OUT_OF_SCOPE)
+    return lexical
 
 
 def _score_diff_bedrock(diff: str, specs: dict) -> float | None:
@@ -343,8 +508,11 @@ def _compute_drift() -> tuple[float, str]:  # noqa: C901, PLR0912  gate state ma
         score = _score_diff_bedrock(diff, specs)
     if score is None:
         if diff:
-            scorer = _score_diff_locally if DEMO_MODE else _score_diff_locally_production
-            score = scorer(diff, spec_text)
+            score = (
+                _score_diff_locally(diff, spec_text)
+                if DEMO_MODE
+                else _score_diff_production(diff, spec_text)
+            )
         else:
             score = 0.0012
 

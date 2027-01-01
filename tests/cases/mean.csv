@@ -1,0 +1,5 @@
+case,values,expected,why
+two,0.01|0.02,0.015,average of two values
+single,0.01,0.01,one value is its own mean
+three,0.01|0.02|0.03,0.02,average of three values
+empty,,0.0,no values is zero rather than an error
