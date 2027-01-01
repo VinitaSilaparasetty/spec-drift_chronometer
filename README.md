@@ -171,28 +171,37 @@ All results were generated with `WARDEN_LLM=mistral` (model `mistral-small-2506`
 
 The dashboard numbers come from hand-crafted sample diffs. To see how the drift
 metric behaves on code it did not write, [`eval/`](eval/) scores real, public
-commit diffs with the shipped production scorer against the real intent specs.
-It is deterministic and offline, needs no API key, and reproduces with
-`python -m eval.run_eval`. The protocol is in [EVAL.md](EVAL.md); the latest run
-is in [`eval/RESULTS.md`](eval/RESULTS.md).
+commit diffs with the shipped production scorer against the real intent specs and
+checks each gate decision against a hand-labelled spec. It is deterministic and
+offline, needs no API key, and reproduces with `python -m eval.run_eval`. The
+protocol and the labels are in [EVAL.md](EVAL.md); the latest run is in
+[`eval/RESULTS.md`](eval/RESULTS.md).
 
-The honest result: at the shipped threshold of 0.0075 the gate fires on every
-real commit tested, in-domain and out.
+[tests/cases/drift_labels.csv](tests/cases/drift_labels.csv) labels every fixture
+`fire` or `clear` by hand. The gate is calibrated to that judgement: a change
+fires only when more than about five sixths of its vocabulary is foreign to the
+intent. On the labelled set every should-clear commit stays clear (0% fire) and
+every should-fire commit fires (100%), and a single threshold separates the two.
 
-- Off-domain commits (Flask, Requests, NumPy, FastAPI): drift 0.0104 to 0.0134, mean 0.0121, 100% fire.
-- This project's own commits, scored against its own intent: drift 0.0082 to 0.0117, mean 0.0103, 100% fire.
-- Crafted demo diffs: only the ones written to echo the spec vocabulary stay below the threshold.
+Two things stay honest in the numbers:
 
-The reason is structural: the metric counts how many code tokens are absent from
-the prose intent files, and real diffs always introduce identifiers that prose
-specs do not contain. There is a real but weak signal (off-domain code ranks
-higher than in-domain code in 0.86 of pairs), yet no single threshold separates
-the two, so the current calibration cannot tell in-domain from out-of-domain code
-on real commits. The [intent-padding failure](EVAL.md) reproduces with a number:
-a foreign diff scoring 0.0134 drops to 0.0010, below the threshold, once its own
-tokens are appended to the intent text, silencing the gate. Closing this gap
-(semantic scoring, recalibration, and the planned signed intent store) is the
-work this evaluation is meant to drive.
+- The margin is narrow. The should-clear set tops out at 0.0074 and the
+  should-fire set starts at 0.0082, on either side of the 0.0075 threshold. The
+  closest clear case is one of this project's own commits that adds an external
+  LLM backend. The calibration fits this small labelled sample; it is not a
+  guarantee on commits at large, and a faithful change that happens to use
+  unfamiliar vocabulary can still false-fire. Lexical novelty cannot tell a
+  faithful change from a drifting one once both are dominated by code
+  identifiers; that needs semantic scoring, which is the next step.
+- The intent-padding guard stops the mechanical attack, not every attack.
+  Pasting a change's own tokens into the intent as a dump line no longer silences
+  the gate: a should-fire diff stays at 0.0109 before and after. Writing the same
+  vocabulary into the intent as grammatical prose still lowers the score. That is
+  disclosure as much as evasion, but the gate cannot tell them apart.
+
+Unrelated library code (Flask, Requests, NumPy, FastAPI) is kept as an unlabelled
+reference, not as gold: it is foreign to the intent by construction and models
+distant code rather than an agent drifting while working on this repository.
 
 ## Contributing
 

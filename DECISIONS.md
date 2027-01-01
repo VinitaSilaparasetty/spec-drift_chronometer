@@ -67,6 +67,41 @@ Each exception below is intentional, not an oversight:
   These are deliberate invariants: the fingerprint ignores key order and changes
   on any edit.
 
+## Recalibrating the drift metric to a labelled spec (January 2027)
+
+The offline evaluation showed the production scorer fired on essentially every
+real commit at the shipped 0.0075 threshold, and that pasting a change's own
+tokens into the intent silenced the gate. Both are fixed here, in
+`_score_diff_locally_production` only. The demo scorer (`_score_diff_locally`,
+`_map_drift_score`) and its hand-written case table are unchanged, as is
+`DRIFT_THRESHOLD`.
+
+- The specification is `tests/cases/drift_labels.csv`: a hand label, `fire` or
+  `clear`, for every fixture, with a reason each. The should-fire class is the
+  crafted critical diffs, which introduce external architecture that leaves the
+  intent's boundary. Off-domain library commits are left unlabelled: unrelated
+  code fires under almost any rule and is a weak positive, so it is kept only as
+  a reference. `tests/test_drift_labels.py` checks the gate decision against the
+  labels.
+- Recalibration: the raw-to-score mapping is piecewise so the gate fires above
+  `_DRIFT_FIRE_BREAKPOINT` (0.84) of novelty rather than at about half. Real
+  diffs are mostly unfamiliar vocabulary even when they follow the intent, so
+  the old breakpoint fired on everything. The endpoints (raw 0 to 0.001, raw 1
+  to 0.014) are unchanged, so the direct scorer test in test_backend.py still
+  holds.
+- Intent-padding guard: `_spec_vocabulary` drops spec lines that read as a pasted
+  token list (at least `_DUMP_LINE_MIN_TOKENS` domain tokens with at most
+  `_DUMP_LINE_MAX_FUNCTION_WORDS` connective words). The busiest real spec line
+  of that shape has eight domain tokens, so the guard changes nothing for the
+  real specs and neutralises a token dump.
+
+What stays honest, recorded here and in EVAL.md and the README: the margin is
+narrow (should-clear tops out at 0.0074, should-fire starts at 0.0082) and rests
+on a small sample, so it is a calibration, not a guarantee; and the guard stops a
+token dump but not foreign vocabulary written into the intent as prose. A robust
+fix needs a fixed reference vocabulary or semantic scoring, which is the next
+step, together with the local-model justification gate.
+
 ## Left alone on purpose
 
 - `datetime.utcnow()` raises a `DeprecationWarning` on Python 3.12. Moving to
